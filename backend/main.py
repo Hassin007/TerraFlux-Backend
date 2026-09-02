@@ -35,16 +35,14 @@ async def lifespan(app: FastAPI):
     yield
 
 app = FastAPI(title="TerraFlux API", version="1.0.0", lifespan=lifespan)
-cors_kwargs = {
-    "allow_origins": settings.CORS_ORIGINS if settings.CORS_ORIGINS else ["*"],
-    "allow_credentials": True,
-    "allow_methods": ["*"],
-    "allow_headers": ["*"],
-}
-if getattr(settings, "CORS_ORIGIN_REGEX", None):
-    cors_kwargs["allow_origin_regex"] = settings.CORS_ORIGIN_REGEX
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.CORS_ORIGINS if settings.CORS_ORIGINS else ["http://localhost:3000"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
-app.add_middleware(CORSMiddleware, **cors_kwargs)
 
 
 from backend.routes.agent import router as agent_router

@@ -92,11 +92,9 @@ class Settings:
             ).split(",")
             if origin.strip()
         ]
-        self.CORS_ORIGIN_REGEX: Optional[str] = os.getenv(
-            "CORS_ORIGIN_REGEX", r"^https:\/\/.*\.vercel\.app$"
-        ) or None
 
         self.TRUSTED_PROXIES: list = [
+
             ip.strip()
             for ip in os.getenv(
                 "TRUSTED_PROXIES",
