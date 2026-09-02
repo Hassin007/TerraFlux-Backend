@@ -9,8 +9,9 @@ FROM python:3.12-slim-bookworm AS runtime
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PORT=8000 \
-    WORKERS=2 \
+    WORKERS=1 \
     MPLCONFIGDIR=/tmp/matplotlib
+
 
 WORKDIR /app
 
@@ -54,9 +55,10 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
 
 # Production ASGI server with Gunicorn process manager and Uvicorn workers
 CMD exec gunicorn backend.main:app \
-    -w ${WORKERS:-2} \
+    -w ${WORKERS:-1} \
     -k uvicorn.workers.UvicornWorker \
     --bind 0.0.0.0:${PORT:-8000} \
     --timeout 120 \
     --access-logfile - \
     --error-logfile -
+
