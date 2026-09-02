@@ -1,0 +1,16 @@
+# NeMo Guardrails configuration reference (TF-SDD-F05 Section 5.4)
+models:
+  - type: main
+    engine: google
+    model: gemini-3.5-flash-lite   # required by config format, not invoked for narrow topic check
+
+  - type: topic_control
+    engine: nim
+    parameters:
+      base_url: "https://integrate.api.nvidia.com/v1"
+      model_name: "llama-3.1-nemoguard-8b-topic-control"
+
+rails:
+  input:
+    flows:
+      - topic safety check input $model=topic_control

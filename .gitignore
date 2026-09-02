@@ -1,0 +1,151 @@
+# =====================================
+# Environment Variables & Secrets
+# =====================================
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.cert
+*.crt
+*service_account*.json
+*credentials*.json
+*secret*.json
+diesel-skyline*.json
+*-*-*-*.json
+
+# =====================================
+# Virtual Environments
+# =====================================
+venv/
+.venv/
+env/
+ENV/
+env.bak/
+venv.bak/
+
+# =====================================
+# Testing & Coverage
+# (None of the tests should be pushed)
+# =====================================
+tests/
+**/tests/
+test_*.py
+*_test.py
+*.test.*
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+.hypothesis/
+
+# =====================================
+# Scripts
+# (No scripts should be pushed)
+# =====================================
+scripts/
+**/scripts/
+*.sh
+*.bat
+*.ps1
+
+# =====================================
+# Free Tools & Workspace Cache Dirs
+# =====================================
+.free
+.free/
+.free*
+.freebuff/
+artifacts/
+.claude/
+
+# =====================================
+# Markdown Files
+# (No md files except README.md)
+# =====================================
+*.md
+**/*.md
+!README.md
+!readme.md
+!**/README.md
+!**/readme.md
+mds/
+
+# =====================================
+# Python Cache & Compiled Files
+# =====================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.python-version
+.mypy_cache/
+.pyre/
+.pytype/
+.ruff_cache/
+
+# =====================================
+# Build & Distribution
+# =====================================
+build/
+dist/
+*.egg-info/
+.eggs/
+pip-wheel-metadata/
+pip-log.txt
+
+# =====================================
+# Jupyter & Notebooks
+# =====================================
+.ipynb_checkpoints/
+
+# =====================================
+# Logs
+# =====================================
+*.log
+logs/
+uvicorn.log
+
+# =====================================
+# Local Data, Large Geo Datasets & Cache
+# =====================================
+data/
+backend/data/cache/
+*.db
+*.sqlite
+*.sqlite3
+*.geojson
+*.geojson.cache
+*.tif
+*.tiff
+*.nc
+*.h5
+*.parquet
+.cache/
+tmp/
+temp/
+
+# =====================================
+# IDEs & Editors
+# =====================================
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+*.sublime-project
+*.sublime-workspace
+
+# =====================================
+# Operating System Files
+# =====================================
+.DS_Store
+Thumbs.db
+Desktop.ini
+ehthumbs.db
+
+frontend/
+mds/
+src/

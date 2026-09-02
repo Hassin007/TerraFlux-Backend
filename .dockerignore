@@ -1,0 +1,61 @@
+# =====================================
+# Git & Version Control
+# =====================================
+.git/
+.gitignore
+.github/
+
+# =====================================
+# Local Virtual Environments & Python Cache
+# =====================================
+venv/
+.venv/
+env/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.coverage
+htmlcov/
+tests/
+
+# =====================================
+# Local Data, Raw GeoJSONs & Caches
+# =====================================
+data/adm0/
+data/adm1/
+data/adm2/
+data/geoBoundaries*.geojson
+data/cache/
+data/agent_generated/
+data/figures_output/
+*.tif
+*.tiff
+*.nc
+*.parquet
+
+# =====================================
+# Local Secrets & Credentials
+# =====================================
+.env
+.env.*
+*.json.key
+*service_account*.json
+*credentials*.json
+*secret*.json
+diesel-skyline*.json
+*-*-*-*.json
+
+# =====================================
+# Temporary & IDE Files
+# =====================================
+.vscode/
+.idea/
+.claude/
+.freebuff/
+artifacts/
+mds/
+plans/
+*.log
+*.tmp
