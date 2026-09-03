@@ -188,12 +188,13 @@ def sample_climate_grid(
     cell_selection: str | None = None,
     model: str | None = None,
     aggregation_mode: str = "mean",
+    isolate_variables: bool = False,
 ) -> dict:
     """
     Samples climate data at a regular grid of points clipped to the
     actual boundary polygon (not just its bounding box).
     Uses multi-variable batching so all core meteorological metrics
-    are fetched and cached together.
+    are fetched and cached together (unless isolate_variables=True).
     Computes targeted on-demand reduction (mean, max, min) for state variables.
     """
     # Import here to avoid circular imports
@@ -227,7 +228,9 @@ def sample_climate_grid(
     except Exception:
         days_span = 30
 
-    if requested_vars and days_span > 365:
+    if isolate_variables and requested_vars:
+        batch_vars = requested_vars
+    elif requested_vars and days_span > 365:
         batch_vars = requested_vars
     else:
         batch_vars = list(dict.fromkeys([
@@ -247,6 +250,7 @@ def sample_climate_grid(
             "cloud_cover_mean",
             "soil_moisture_0_to_7cm_mean",
         ] + requested_vars))
+
 
     # ── Cache check ────────────────────────────────────────────────────────────────
     cache_key = _climate_cache_key(region_id, start_date, end_date, grid_size, cell_selection=cell_sel, model=model_name, aggregation_mode=aggregation_mode)

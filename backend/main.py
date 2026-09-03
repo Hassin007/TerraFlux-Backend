@@ -573,7 +573,7 @@ def _prepare_figure_and_render_sync(req: FigureRequest) -> tuple[plt.Figure, dic
         else:
             try:
                 from tools.climate_tool import sample_climate_grid
-                gsize = req.grid_size or 5
+                gsize = min(req.grid_size or 5, 5)
                 res = sample_climate_grid(
                     boundary_geojson=boundary,
                     variables=[req.variable],
@@ -581,10 +581,19 @@ def _prepare_figure_and_render_sync(req: FigureRequest) -> tuple[plt.Figure, dic
                     end_date=end_d,
                     grid_size=gsize,
                     region_id=region_name.lower().replace(" ", "_"),
+                    isolate_variables=True,
                 )
                 climate_grid = res.get("point_results") or res.get("points") or []
             except Exception as e:
                 logger.warning(f"Spatial map grid sample warning: {e}")
+                climate_grid = None
+
+        if not climate_grid or len(climate_grid) < 3:
+            raise HTTPException(
+                status_code=422,
+                detail="Climate data could not be retrieved for this region and date range. Please verify the date selection or retry."
+            )
+
 
     if req.baseline_period and req.figure_type in ["anomaly", "heatmap"]:
         time_label += f" (Baseline: {req.baseline_period})"

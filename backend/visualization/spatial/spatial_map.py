@@ -274,6 +274,18 @@ def plot_spatial_climate_map(
         # Unit title above colorbar
         cax.set_title(var_info["unit"], fontsize=int(9.5 * font_scale), color=theme["text_color"], pad=8, fontweight="bold")
     else:
+        # Visual notification on map that data layer was not present
+        ax_map.text(
+            0.5, 0.5,
+            "Notice: Climate data layer unavailable for this query",
+            transform=ax_map.transAxes,
+            ha="center", va="center",
+            fontsize=int(10 * font_scale),
+            fontweight="bold",
+            color="#991b1b",
+            bbox=dict(boxstyle="round,pad=0.6", facecolor="#fef2f2", edgecolor="#f87171", alpha=0.95),
+            zorder=10
+        )
         # Generic colorbar if no grid points
         cmap = plt.get_cmap(var_info["cmap"])
         norm = mpl.colors.Normalize(vmin=var_info["default_range"][0], vmax=var_info["default_range"][1])
@@ -287,6 +299,7 @@ def plot_spatial_climate_map(
         )
         cbar.ax.tick_params(colors=theme["dim_color"], labelsize=int(8.5 * font_scale))
         cax.set_title(var_info["unit"], fontsize=int(9.5 * font_scale), color=theme["text_color"], pad=8, fontweight="bold")
+
 
     # 7. Header and Footer Banners
     title = f"{var_info['title']} — {region_name}"
