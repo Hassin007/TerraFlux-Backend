@@ -13,6 +13,7 @@ from typing import Dict, Any, Optional
 from ..common.theme import apply_figure_theme, get_theme
 from ..common.labels import format_header_banner, format_footer_banner
 from ..common.presets import get_preset_figsize
+from ..common.frame import draw_inner_card
 
 MONTH_NAMES = [
     "January", "February", "March", "April", "May", "June",
@@ -39,6 +40,8 @@ def plot_seasonal_climatology(
     figsize, dpi, font_scale = get_preset_figsize(preset)
     fig, ax_precip = plt.subplots(figsize=figsize, dpi=dpi)
     theme = apply_figure_theme(fig, ax_precip, theme_name=theme_name, font_scale=font_scale)
+    draw_inner_card(fig, rect=(0.05, 0.09, 0.90, 0.73), theme=theme)
+    ax_precip.set_facecolor(theme.get("card_fill", "#f0f7ff") if theme_name != "dark_modern" else theme.get("card_bg", "#111827"))
 
     df = df_climatology.copy().sort_values("month")
     months = df["month"].values
@@ -99,19 +102,26 @@ def plot_seasonal_climatology(
     ax_precip.legend(
         handles1 + handles2, labels1 + labels2,
         loc="upper center",
-        bbox_to_anchor=(0.5, -0.15),
+        bbox_to_anchor=(0.5, -0.10),
         ncol=2,
         frameon=True,
-        facecolor=theme["bg_color"],
-        edgecolor=theme["border_color"],
+        facecolor=theme.get("bg_color", "#ffffff"),
+        edgecolor=theme.get("border_color", "#cbd5e1"),
         fontsize=int(9.5 * font_scale)
     )
 
     # 5. Header & Footer
-    title = f"Seasonal Climatology (Climograph) — {region_name}"
-    subtitle = f"Mean Monthly Temperature Cycle and Precipitation Climatology ({start_year}–{end_year})"
+    title = f"Seasonal Climatology (Climograph) – {region_name}"
+    subtitle = f"{start_year}-01-01 -> {end_year}-12-31  ·  Monthly Cycle Climatology"
     format_header_banner(fig, title, subtitle, theme, font_scale=font_scale)
-    format_footer_banner(fig, theme=theme, font_scale=font_scale, show_projection=False)
+    format_footer_banner(
+        fig,
+        data_source="ERA5 Reanalysis",
+        theme=theme,
+        font_scale=font_scale,
+        show_projection=False,
+        temporal_meta="Temporal: Monthly Climatology",
+    )
 
-    fig.subplots_adjust(top=0.84, bottom=0.20, left=0.08, right=0.92)
+    fig.subplots_adjust(top=0.80, bottom=0.18, left=0.09, right=0.91)
     return fig

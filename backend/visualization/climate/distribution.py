@@ -13,6 +13,7 @@ from typing import Dict, Any, Optional
 from ..common.theme import apply_figure_theme, get_theme
 from ..common.labels import get_variable_info, format_header_banner, format_footer_banner
 from ..common.presets import get_preset_figsize
+from ..common.frame import draw_inner_card
 
 
 def plot_climate_distribution(
@@ -31,6 +32,8 @@ def plot_climate_distribution(
     figsize, dpi, font_scale = get_preset_figsize(preset)
     fig, ax = plt.subplots(figsize=figsize, dpi=dpi)
     theme = apply_figure_theme(fig, ax, theme_name=theme_name, font_scale=font_scale)
+    draw_inner_card(fig, rect=(0.05, 0.09, 0.90, 0.73), theme=theme)
+    ax.set_facecolor(theme.get("card_fill", "#f0f7ff") if theme_name != "dark_modern" else theme.get("card_bg", "#111827"))
     var_info = get_variable_info(variable)
 
     clean_vals = values[~np.isnan(values)]
@@ -109,12 +112,18 @@ def plot_climate_distribution(
     ax.set_ylabel("Probability Density", fontsize=int(10 * font_scale))
     ax.legend(loc="upper left", frameon=True, facecolor=theme["bg_color"], edgecolor=theme["border_color"], fontsize=int(8 * font_scale))
 
-    # 7. Header & Footer
-    period_str = f"({start_year}–{end_year})" if start_year and end_year else ""
-    title = f"{var_info['short_title']} Distribution & Extremes — {region_name}"
-    subtitle = f"Statistical probability density, percentile thresholds, and extreme value frequency {period_str}"
+    date_range_str = f"{start_year}-01-01 -> {end_year}-12-31" if start_year and end_year else "Historical Observations"
+    title = f"{var_info['short_title']} Distribution & Extremes – {region_name}"
+    subtitle = f"{date_range_str}  ·  Probability Density & Thresholds"
     format_header_banner(fig, title, subtitle, theme, font_scale=font_scale)
-    format_footer_banner(fig, theme=theme, font_scale=font_scale, show_projection=False)
+    format_footer_banner(
+        fig,
+        data_source="ERA5 Reanalysis",
+        theme=theme,
+        font_scale=font_scale,
+        show_projection=False,
+        temporal_meta="Temporal: Probability Density Function",
+    )
 
-    fig.subplots_adjust(top=0.84, bottom=0.14, left=0.08, right=0.94)
+    fig.subplots_adjust(top=0.80, bottom=0.15, left=0.09, right=0.91)
     return fig

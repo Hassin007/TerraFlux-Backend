@@ -11,6 +11,7 @@ from typing import Dict, Any, Optional
 from ..common.theme import apply_figure_theme, get_theme
 from ..common.labels import get_variable_info, format_header_banner, format_footer_banner
 from ..common.presets import get_preset_figsize
+from ..common.frame import draw_inner_card
 
 
 def plot_precipitation_bars(
@@ -33,6 +34,8 @@ def plot_precipitation_bars(
     figsize, dpi, font_scale = get_preset_figsize(preset)
     fig, ax = plt.subplots(figsize=figsize, dpi=dpi)
     theme = apply_figure_theme(fig, ax, theme_name=theme_name, font_scale=font_scale)
+    draw_inner_card(fig, rect=(0.05, 0.09, 0.90, 0.73), theme=theme)
+    ax.set_facecolor(theme.get("card_fill", "#f0f7ff") if theme_name != "dark_modern" else theme.get("card_bg", "#111827"))
     var_info = get_variable_info("precipitation_sum")
 
     df = df.copy()
@@ -103,11 +106,18 @@ def plot_precipitation_bars(
     ax.legend(loc="upper right", frameon=True, facecolor=theme["bg_color"], edgecolor=theme["border_color"], fontsize=int(8.5 * font_scale))
 
     # 5. Header & Footer
-    period_str = f"({start_year}–{end_year})" if start_year and end_year else ""
-    title = f"Precipitation Totals — {region_name}"
-    subtitle = f"Temporal precipitation aggregation and period normal {period_str}"
+    date_range_str = f"{start_year}-01-01 -> {end_year}-12-31" if start_year and end_year else "Historical Observations"
+    title = f"Precipitation Totals – {region_name}"
+    subtitle = f"{date_range_str}  ·  Temporal Aggregation & Normal"
     format_header_banner(fig, title, subtitle, theme, font_scale=font_scale)
-    format_footer_banner(fig, theme=theme, font_scale=font_scale, show_projection=False)
+    format_footer_banner(
+        fig,
+        data_source="ERA5 Reanalysis",
+        theme=theme,
+        font_scale=font_scale,
+        show_projection=False,
+        temporal_meta="Temporal: Precipitation Sums",
+    )
 
-    fig.subplots_adjust(top=0.84, bottom=0.16, left=0.08, right=0.94)
+    fig.subplots_adjust(top=0.80, bottom=0.18, left=0.09, right=0.91)
     return fig

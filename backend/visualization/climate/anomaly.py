@@ -11,6 +11,7 @@ from typing import Dict, Any, Optional
 from ..common.theme import apply_figure_theme, get_theme
 from ..common.labels import get_variable_info, format_header_banner, format_footer_banner
 from ..common.presets import get_preset_figsize
+from ..common.frame import draw_inner_card
 
 
 def plot_climate_anomaly(
@@ -35,6 +36,8 @@ def plot_climate_anomaly(
     figsize, dpi, font_scale = get_preset_figsize(preset)
     fig, ax = plt.subplots(figsize=figsize, dpi=dpi)
     theme = apply_figure_theme(fig, ax, theme_name=theme_name, font_scale=font_scale)
+    draw_inner_card(fig, rect=(0.05, 0.09, 0.90, 0.73), theme=theme)
+    ax.set_facecolor(theme.get("card_fill", "#f0f7ff") if theme_name != "dark_modern" else theme.get("card_bg", "#111827"))
     var_info = get_variable_info(variable)
 
     df = df.copy().sort_values("year")
@@ -121,10 +124,17 @@ def plot_climate_anomaly(
     end_y = int(years[-1])
     base_info_str = f"compared to the {baseline_period} baseline mean ({baseline_mean:.1f} {var_info['unit']})" if baseline_mean is not None else f"compared to the {baseline_period} baseline mean"
     
-    title = f"Annual {var_info['short_title']} Anomalies — {region_name}"
-    subtitle = f"The difference in average {var_info['short_title'].lower()} {base_info_str} ({start_y}–{end_y})"
+    title = f"Annual {var_info['short_title']} Anomalies – {region_name}"
+    subtitle = f"{start_y}-01-01 -> {end_y}-12-31  ·  Baseline {baseline_period}"
     format_header_banner(fig, title, subtitle, theme, font_scale=font_scale)
-    format_footer_banner(fig, theme=theme, font_scale=font_scale, show_projection=False)
+    format_footer_banner(
+        fig,
+        data_source="ERA5 Reanalysis",
+        theme=theme,
+        font_scale=font_scale,
+        show_projection=False,
+        temporal_meta="Temporal: Annual Deviations",
+    )
 
-    fig.subplots_adjust(top=0.84, bottom=0.12, left=0.08, right=0.92)
+    fig.subplots_adjust(top=0.80, bottom=0.15, left=0.09, right=0.91)
     return fig

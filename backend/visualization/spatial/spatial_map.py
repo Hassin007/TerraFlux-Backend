@@ -18,6 +18,7 @@ import os
 from ..common.theme import apply_figure_theme, get_theme
 from ..common.labels import get_variable_info, format_header_banner, format_footer_banner
 from ..common.presets import get_preset_figsize
+from ..common.frame import draw_inner_card
 
 
 def plot_spatial_climate_map(
@@ -75,21 +76,29 @@ def plot_spatial_climate_map(
     # Add buffer around region for cartographic breathing room
     lon_span = max(0.1, max_lon - min_lon)
     lat_span = max(0.1, max_lat - min_lat)
-    pad_lon = lon_span * 0.08
-    pad_lat = lat_span * 0.08
+    pad_lon = lon_span * 0.12
+    pad_lat = lat_span * 0.12
     extent = [min_lon - pad_lon, max_lon + pad_lon, min_lat - pad_lat, max_lat + pad_lat]
 
-    # Map Axes position (leaving room for header, footer, and right-side colorbar)
-    # [left, bottom, width, height]
-    ax_map = fig.add_axes([0.08, 0.12, 0.74, 0.72], projection=proj)
-    theme = apply_figure_theme(fig, ax_map, theme_name=theme_name, font_scale=font_scale)
+    theme = get_theme(theme_name)
+    # Inner Viewport Card container
+    draw_inner_card(fig, rect=(0.05, 0.080, 0.90, 0.725), theme=theme)
+
+    # Map Axes position inside inner card (elevated bottom margin for East longitude coordinate labels)
+    ax_map = fig.add_axes([0.075, 0.135, 0.745, 0.640], projection=proj, zorder=1)
+    apply_figure_theme(fig, ax_map, theme_name=theme_name, font_scale=font_scale)
+    ax_map.patch.set_alpha(0)
+    if hasattr(ax_map, "spines") and "geo" in ax_map.spines:
+        ax_map.spines["geo"].set_visible(False)
     var_info = get_variable_info(variable)
 
     ax_map.set_extent(extent, crs=proj)
 
     # 1. Base Geographic Features
-    ax_map.add_feature(cfeature.LAND, facecolor="#f8fafc" if theme_name != "dark_modern" else "#1e293b", zorder=1)
-    ax_map.add_feature(cfeature.OCEAN, facecolor="#e0f2fe" if theme_name != "dark_modern" else "#0f172a", zorder=1)
+    ocean_fill = theme.get("card_fill", "#f0f7ff") if theme_name != "dark_modern" else "#0f172a"
+    land_fill = "#f8fafc" if theme_name != "dark_modern" else "#1e293b"
+    ax_map.add_feature(cfeature.LAND, facecolor=land_fill, zorder=1)
+    ax_map.add_feature(cfeature.OCEAN, facecolor=ocean_fill, zorder=1)
     ax_map.add_feature(cfeature.COASTLINE, linewidth=0.8, edgecolor="#64748b", zorder=4)
     ax_map.add_feature(cfeature.BORDERS, linewidth=0.8, edgecolor="#475569", linestyle=":", zorder=4)
 
@@ -257,13 +266,15 @@ def plot_spatial_climate_map(
     )
     gl.top_labels = False
     gl.right_labels = False
+    gl.xpadding = 7
+    gl.ypadding = 7
     gl.xlabel_style = {"size": int(8 * font_scale), "color": theme["dim_color"]}
     gl.ylabel_style = {"size": int(8 * font_scale), "color": theme["dim_color"]}
 
     # 6. Right-Side Colorbar Legend Matching Schematic
     if mesh_contour is not None:
-        cax = fig.add_axes([0.84, 0.18, 0.025, 0.60])
-        cbar = fig.colorbar(mesh_contour, cax=cax, orientation="vertical")
+        cax = fig.add_axes([0.845, 0.155, 0.020, 0.600])
+        cbar = fig.colorbar(mesh_contour, cax=cax, orientation="vertical", extend="both")
         cbar.set_label(
             f"{var_info['title']} ({var_info['unit']})",
             fontsize=int(9.5 * font_scale),
@@ -289,8 +300,8 @@ def plot_spatial_climate_map(
         # Generic colorbar if no grid points
         cmap = plt.get_cmap(var_info["cmap"])
         norm = mpl.colors.Normalize(vmin=var_info["default_range"][0], vmax=var_info["default_range"][1])
-        cax = fig.add_axes([0.84, 0.18, 0.025, 0.60])
-        cbar = fig.colorbar(mpl.cm.ScalarMappable(norm=norm, cmap=cmap), cax=cax, orientation="vertical")
+        cax = fig.add_axes([0.845, 0.155, 0.020, 0.600])
+        cbar = fig.colorbar(mpl.cm.ScalarMappable(norm=norm, cmap=cmap), cax=cax, orientation="vertical", extend="both")
         cbar.set_label(
             f"{var_info['title']} ({var_info['unit']})",
             fontsize=int(9.5 * font_scale),
@@ -302,7 +313,7 @@ def plot_spatial_climate_map(
 
 
     # 7. Header and Footer Banners
-    title = f"{var_info['title']} — {region_name}"
+    title = f"{var_info['title']} – {region_name}"
     subtitle = f"{time_label}"
     format_header_banner(fig, title, subtitle, theme, font_scale=font_scale)
     format_footer_banner(

@@ -12,6 +12,7 @@ from typing import Dict, Any, Optional
 from ..common.theme import apply_figure_theme, get_theme
 from ..common.labels import get_variable_info, format_header_banner, format_footer_banner
 from ..common.presets import get_preset_figsize
+from ..common.frame import draw_inner_card
 
 MONTH_ABBR = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
@@ -35,6 +36,8 @@ def plot_year_month_heatmap(
     figsize, dpi, font_scale = get_preset_figsize(preset)
     fig, ax = plt.subplots(figsize=figsize, dpi=dpi)
     theme = apply_figure_theme(fig, ax, theme_name=theme_name, font_scale=font_scale)
+    draw_inner_card(fig, rect=(0.05, 0.09, 0.90, 0.73), theme=theme)
+    ax.set_facecolor(theme.get("card_fill", "#f0f7ff") if theme_name != "dark_modern" else theme.get("card_bg", "#111827"))
     var_info = get_variable_info(variable)
 
     df = df.copy()
@@ -120,15 +123,27 @@ def plot_year_month_heatmap(
     except Exception:
         year_span_str = f"({start_year}–{end_year})" if start_year and end_year else ""
 
+    try:
+        date_range_str = f"{y_min}-01-01 -> {y_max}-12-31"
+    except Exception:
+        date_range_str = f"{start_year}-01-01 -> {end_year}-12-31" if start_year and end_year else "Historical Observations"
+
     if is_anomaly:
-        title = f"Year × Month {var_info['short_title']} Anomalies — {region_name}"
-        subtitle = f"Monthly climatological anomalies relative to {baseline_period or '1991–2020'} {year_span_str}".strip()
+        title = f"Year × Month {var_info['short_title']} Anomalies – {region_name}"
+        subtitle = f"{date_range_str}  ·  Baseline {baseline_period or '1991–2020'}"
     else:
-        title = f"Year × Month {var_info['short_title']} Matrix — {region_name}"
-        subtitle = f"Seasonal cycle, interannual variability, and decadal trajectory {year_span_str}".strip()
+        title = f"Year × Month {var_info['short_title']} Matrix – {region_name}"
+        subtitle = f"{date_range_str}  ·  Seasonal Cycle & Interannual Variability"
 
     format_header_banner(fig, title, subtitle, theme, font_scale=font_scale)
-    format_footer_banner(fig, theme=theme, font_scale=font_scale, show_projection=False)
+    format_footer_banner(
+        fig,
+        data_source="ERA5 Reanalysis",
+        theme=theme,
+        font_scale=font_scale,
+        show_projection=False,
+        temporal_meta="Temporal: Monthly Matrix",
+    )
 
-    fig.subplots_adjust(top=0.84, bottom=0.12, left=0.08, right=0.92)
+    fig.subplots_adjust(top=0.80, bottom=0.15, left=0.09, right=0.91)
     return fig

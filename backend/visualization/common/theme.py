@@ -11,12 +11,17 @@ THEMES: Dict[str, Dict[str, Any]] = {
     "publication_light": {
         "bg_color": "#ffffff",
         "card_bg": "#fcfdfd",
+        "card_fill": "#f0f7ff",       # soft icy-blue viewport frame
+        "card_border": "#bfdbfe",     # subtle crisp rounded border
+        "badge_bg": "#0b0f19",        # dark brand pill background
+        "badge_text": "#ffffff",
         "text_color": "#0f172a",
         "subtitle_color": "#475569",
         "dim_color": "#64748b",
         "grid_color": "#e2e8f0",
         "border_color": "#cbd5e1",
         "accent_color": "#2563eb",
+        "accent_blue": "#2563eb",
         "anomaly_pos": "#d73027",    # warm red
         "anomaly_neg": "#4575b4",    # cool blue
         "precip_bar": "#1d3557",     # deep navy slate
@@ -27,12 +32,17 @@ THEMES: Dict[str, Dict[str, Any]] = {
     "presentation_light": {
         "bg_color": "#f8fafc",
         "card_bg": "#ffffff",
+        "card_fill": "#f0f7ff",
+        "card_border": "#bfdbfe",
+        "badge_bg": "#0b0f19",
+        "badge_text": "#ffffff",
         "text_color": "#0f172a",
         "subtitle_color": "#334155",
         "dim_color": "#64748b",
         "grid_color": "#e2e8f0",
         "border_color": "#cbd5e1",
         "accent_color": "#1d4ed8",
+        "accent_blue": "#2563eb",
         "anomaly_pos": "#dc2626",
         "anomaly_neg": "#2563eb",
         "precip_bar": "#0f172a",
@@ -43,12 +53,17 @@ THEMES: Dict[str, Dict[str, Any]] = {
     "dark_modern": {
         "bg_color": "#0b0f19",
         "card_bg": "#111827",
+        "card_fill": "#111827",
+        "card_border": "#1e293b",
+        "badge_bg": "#020e24",
+        "badge_text": "#f8fafc",
         "text_color": "#f8fafc",
         "subtitle_color": "#cbd5e1",
         "dim_color": "#94a3b8",
         "grid_color": "#1e293b",
         "border_color": "#334155",
         "accent_color": "#60a5fa",
+        "accent_blue": "#38bdf8",
         "anomaly_pos": "#ef4444",
         "anomaly_neg": "#38bdf8",
         "precip_bar": "#38bdf8",

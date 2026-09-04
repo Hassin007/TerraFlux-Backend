@@ -11,6 +11,7 @@ from typing import Dict, Any, Optional
 from ..common.theme import apply_figure_theme, get_theme
 from ..common.labels import get_variable_info, format_header_banner, format_footer_banner
 from ..common.presets import get_preset_figsize
+from ..common.frame import draw_inner_card
 from backend.tools.trend_math import compute_ols_trend
 from backend.models.agent import InsufficientDataForTrendError
 
@@ -33,6 +34,8 @@ def plot_climate_trend(
     figsize, dpi, font_scale = get_preset_figsize(preset)
     fig, ax = plt.subplots(figsize=figsize, dpi=dpi)
     theme = apply_figure_theme(fig, ax, theme_name=theme_name, font_scale=font_scale)
+    draw_inner_card(fig, rect=(0.05, 0.09, 0.90, 0.73), theme=theme)
+    ax.set_facecolor(theme.get("card_fill", "#f0f7ff") if theme_name != "dark_modern" else theme.get("card_bg", "#111827"))
     var_info = get_variable_info(variable)
     
     # Process dataframe
@@ -112,10 +115,18 @@ def plot_climate_trend(
     end_str = str(end_year) if end_year else (pd.to_datetime(x_dates[-1]).strftime('%Y') if len(x_dates) else "")
     period_str = f"({start_str}–{end_str})" if start_str and end_str else ""
     
-    title = f"{var_info['title']} Trend — {region_name}"
-    subtitle = f"Historical observations, rolling climatological mean, and linear trajectory {period_str}"
+    title = f"{var_info['title']} Trend – {region_name}"
+    date_range_str = f"{start_str}-01-01 -> {end_str}-12-31" if start_str and end_str else "Historical Observations"
+    subtitle = f"{date_range_str}  ·  Rolling Mean & Trajectory"
     format_header_banner(fig, title, subtitle, theme, font_scale=font_scale)
-    format_footer_banner(fig, theme=theme, font_scale=font_scale, show_projection=False)
+    format_footer_banner(
+        fig,
+        data_source="ERA5 Reanalysis",
+        theme=theme,
+        font_scale=font_scale,
+        show_projection=False,
+        temporal_meta="Temporal: Monthly Aggregation",
+    )
     
-    fig.subplots_adjust(top=0.84, bottom=0.12, left=0.08, right=0.94)
+    fig.subplots_adjust(top=0.80, bottom=0.15, left=0.09, right=0.91)
     return fig
