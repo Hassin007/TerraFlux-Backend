@@ -67,9 +67,22 @@ def resolve_region(
     if isinstance(resolved_name, str):
         resolved_name = resolved_name.strip()
 
+    resolved_country = (
+        props.get("country_code_3")
+        or props.get("ISO_A3")
+        or props.get("GID_0")
+        or props.get("adm0_a3")
+        or props.get("country_code")
+        or country_code
+    )
+    if isinstance(resolved_country, str) and resolved_country.strip():
+        resolved_country = resolved_country.strip().upper()
+    else:
+        resolved_country = country_code
+
     result = RegionResolution(
         region_name=resolved_name,
-        country_code=country_code,
+        country_code=resolved_country,
         admin_level=admin_level,
         geojson=geojson,
         strategy_used=strategy_used,
@@ -78,6 +91,6 @@ def resolve_region(
     )
     logger.info(
         f"resolve_region succeeded for '{region_name}': "
-        f"resolved_name='{resolved_name}', strategy='{strategy_used}', fallback={fallback_used}"
+        f"resolved_name='{resolved_name}', country='{resolved_country}', strategy='{strategy_used}', fallback={fallback_used}"
     )
     return result

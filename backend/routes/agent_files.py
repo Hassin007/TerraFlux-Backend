@@ -77,4 +77,8 @@ async def get_generated_file(filename: str):
     # 5. Serve the file
     ext = file_path.suffix.lower()
     media_type = MEDIA_TYPES.get(ext, "application/octet-stream")
-    return FileResponse(path=str(file_path), media_type=media_type)
+    return FileResponse(
+        path=str(file_path),
+        media_type=media_type,
+        headers={"Content-Disposition": f'inline; filename="{clean_filename}"'}
+    )

@@ -521,14 +521,17 @@ def _prepare_figure_and_render_sync(req: FigureRequest) -> tuple[plt.Figure, dic
     lat = req.latitude
     lon = req.longitude
 
+    clean_osm_id = (req.osm_id or "").strip() or None
+    clean_osm_type = (req.osm_type or "").strip() or None
+
     if lat is None or lon is None or req.figure_type in ["spatial_map", "temperature_map", "precipitation_map", "anomaly_map"]:
         try:
             boundary, _ = get_boundary(
                 region_name=region_name,
                 country_code=req.country_code or "WLD",
                 admin_level=req.admin_level,
-                osm_id=req.osm_id,
-                osm_type=req.osm_type,
+                osm_id=clean_osm_id,
+                osm_type=clean_osm_type,
                 parent_chain=req.parent_chain or [],
             )
             if boundary and boundary.get("features"):
@@ -566,11 +569,11 @@ def _prepare_figure_and_render_sync(req: FigureRequest) -> tuple[plt.Figure, dic
             detail=decision.get("reason", "Variable unsupported for multi-decadal query.")
         )
 
-    if req.figure_type in ["spatial_map", "temperature_map", "precipitation_map", "anomaly_map"] and boundary:
+    if req.figure_type in ["spatial_map", "temperature_map", "precipitation_map", "anomaly_map"]:
         if req.climate_grid and len(req.climate_grid) >= 3:
             logger.info(f"Re-using client-provided climate_grid points ({len(req.climate_grid)} points) for spatial map figure.")
             climate_grid = req.climate_grid
-        else:
+        elif boundary and boundary.get("features"):
             try:
                 from tools.climate_tool import sample_climate_grid
                 gsize = min(req.grid_size or 5, 5)
@@ -587,6 +590,8 @@ def _prepare_figure_and_render_sync(req: FigureRequest) -> tuple[plt.Figure, dic
             except Exception as e:
                 logger.warning(f"Spatial map grid sample warning: {e}")
                 climate_grid = None
+        else:
+            climate_grid = None
 
         if not climate_grid or len(climate_grid) < 3:
             raise HTTPException(

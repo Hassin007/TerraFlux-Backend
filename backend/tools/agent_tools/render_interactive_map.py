@@ -39,13 +39,34 @@ def _compute_bbox(geojson: dict) -> Optional[List[float]]:
 
 
 def _extract_osm_meta(geojson: dict) -> Dict[str, Any]:
-    """Extracts osm_id and osm_type if present in GeoJSON feature properties."""
-    meta: Dict[str, Any] = {"osm_id": None, "osm_type": None}
+    """Extracts osm_id, osm_type, country codes, and parent_chain if present in GeoJSON feature properties."""
+    meta: Dict[str, Any] = {
+        "osm_id": None,
+        "osm_type": None,
+        "country_code_3": None,
+        "country_code_2": None,
+        "parent_chain": [],
+    }
     features = geojson.get("features", [])
     if features:
         props = features[0].get("properties", {}) or {}
         meta["osm_id"] = props.get("osm_id") or props.get("id")
         meta["osm_type"] = props.get("osm_type") or props.get("type")
+        cc3 = (
+            props.get("country_code_3")
+            or props.get("ISO_A3")
+            or props.get("GID_0")
+            or props.get("adm0_a3")
+            or props.get("country_code")
+        )
+        if cc3 and isinstance(cc3, str):
+            meta["country_code_3"] = cc3.strip().upper()
+        cc2 = props.get("country_code_2") or props.get("ISO_A2")
+        if cc2 and isinstance(cc2, str) and len(cc2.strip()) == 2:
+            meta["country_code_2"] = cc2.strip().upper()
+        pchain = props.get("parent_chain")
+        if isinstance(pchain, list):
+            meta["parent_chain"] = pchain
     return meta
 
 
@@ -64,24 +85,6 @@ def render_interactive_map(
     """
     Renders and switches the interactive WebGIS 3D map viewport to a target region
     with selected climate variable, statistical reducer, and date range.
-
-    Args:
-        region_name: The geographic location or administrative region (e.g. "Karachi", "Sindh", "France").
-        variable: The climate variable to display (e.g. "temperature_2m_mean", "precipitation_sum", "wind_speed_10m_max").
-        aggregation_mode: Statistical reducer ('mean', 'max', or 'min').
-            - 'mean': Temporal average (default).
-            - 'max': Peak extreme values (e.g. heatwaves, max wind).
-            - 'min': Lowest extreme values (e.g. freezes, cold snaps).
-        start_date: Start date formatted as YYYY-MM-DD (e.g. "2021-01-01").
-        end_date: End date formatted as YYYY-MM-DD (e.g. "2025-12-31").
-        rainfall_scale_mode: Scaling mode for rainfall ('standard', 'auto', 'custom').
-        rainfall_custom_min: Custom minimum scale value in mm if rainfall_scale_mode is 'custom'.
-        rainfall_custom_max: Custom maximum scale value in mm if rainfall_scale_mode is 'custom'.
-        country_code: 3-letter ISO country code if known (default "WLD").
-        admin_level: Administrative boundary level (0: Country, 1: State/Province, 2: District, 3: Local).
-
-    Returns:
-        Structured client action payload consumed by the frontend WebGIS map engine.
     """
     logger.info(
         f"render_interactive_map called: region='{region_name}', var='{variable}', "
@@ -152,17 +155,28 @@ def render_interactive_map(
             "message": f"Error resolving boundary for '{region_name}': {e}",
         }
 
-    # 6. Extract Centroid & Bbox
+    # 6. Extract Centroid, Bbox & Metadata
     lat, lon = get_centroid(region_res.geojson)
     bbox = _compute_bbox(region_res.geojson)
     osm_meta = _extract_osm_meta(region_res.geojson)
+
+    cc3 = osm_meta.get("country_code_3") or region_res.country_code or country_code
+    cc2 = osm_meta.get("country_code_2")
+    if not cc2 and cc3 and len(cc3) == 3:
+        try:
+            from backend.tools.boundary_tool import _alpha3_to_alpha2
+            cc2 = _alpha3_to_alpha2(cc3)
+        except Exception:
+            cc2 = None
 
     # 7. Construct Structured Client Action Payload
     return {
         "status": "ok",
         "action": "render_interactive_map",
         "region_name": region_res.region_name,
-        "country_code": region_res.country_code or country_code,
+        "country_code": cc3,
+        "country_code_2": cc2,
+        "country_code_3": cc3,
         "admin_level": region_res.admin_level,
         "variable": variable,
         "aggregation_mode": aggregation_mode,
@@ -176,5 +190,6 @@ def render_interactive_map(
         "lon": float(lon),
         "osm_id": osm_meta.get("osm_id"),
         "osm_type": osm_meta.get("osm_type"),
+        "parent_chain": osm_meta.get("parent_chain") or [],
         "display_name": region_res.region_name,
     }

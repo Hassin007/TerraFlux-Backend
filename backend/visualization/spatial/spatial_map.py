@@ -114,11 +114,11 @@ def plot_spatial_climate_map(
             for pt in climate_grid:
                 lat = pt.get("lat")
                 lon = pt.get("lon")
-                # Look for variable in point dict, values subdict, summary, or daily
+                # Look for variable in point dict, values subdict, summary, daily, or flat value
                 val = None
                 if "values" in pt and isinstance(pt["values"], dict) and variable in pt["values"]:
                     val = pt["values"][variable]
-                elif variable in pt:
+                elif variable in pt and pt[variable] is not None:
                     val = pt[variable]
                 elif "summary" in pt and isinstance(pt["summary"], dict) and variable in pt["summary"]:
                     val = pt["summary"][variable].get("mean")
@@ -126,6 +126,10 @@ def plot_spatial_climate_map(
                     nums = [v for v in pt["daily"][variable] if v is not None]
                     if nums:
                         val = np.mean(nums)
+                elif "value" in pt and pt["value"] is not None:
+                    val = pt["value"]
+                elif "val" in pt and pt["val"] is not None:
+                    val = pt["val"]
                 
                 if val is not None and not np.isnan(val) and lat is not None and lon is not None:
                     pts_lats.append(lat)
