@@ -88,10 +88,11 @@ class Settings:
             origin.strip()
             for origin in os.getenv(
                 "CORS_ORIGINS",
-                "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000"
+                "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000,http://localhost:3001,https://terra-flux-frontend.vercel.app"
             ).split(",")
             if origin.strip()
         ]
+        self.CORS_ORIGIN_REGEX: str = os.getenv("CORS_ORIGIN_REGEX", r"^https://.*\.vercel\.app$")
 
         self.TRUSTED_PROXIES: list = [
 

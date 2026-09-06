@@ -38,9 +38,11 @@ app = FastAPI(title="TerraFlux API", version="1.0.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.CORS_ORIGINS if settings.CORS_ORIGINS else ["http://localhost:3000"],
+    allow_origin_regex=getattr(settings, "CORS_ORIGIN_REGEX", r"^https://.*\.vercel\.app$"),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Disposition", "X-Climate-Notice"],
 )
 
 
