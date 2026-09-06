@@ -23,6 +23,7 @@ from backend.tools.agent_tools.render_figure import render_figure
 from backend.tools.agent_tools.list_child_regions import list_child_regions
 from backend.tools.agent_tools.compare_region_trends import compare_region_trends
 from backend.tools.agent_tools.render_interactive_map import render_interactive_map
+from backend.tools.agent_tools.get_weather_forecast import get_weather_forecast
 from backend.models.agent import (
     RegionNotFoundError,
     InvalidVariableError,
@@ -79,6 +80,7 @@ def get_llm():
         list_child_regions,
         compare_region_trends,
         render_interactive_map,
+        get_weather_forecast,
     ])
 
 
@@ -240,6 +242,19 @@ def tool_node(state: AgentState) -> dict:
                 res = tool_call_guard.run(
                     render_interactive_map,
                     tool_name="render_interactive_map",
+                    timeout_seconds=DEFAULT_TOOL_TIMEOUT_SECONDS,
+                    **args,
+                )
+                tool_output = json.dumps(res)
+            except ToolTimeoutError as e:
+                tool_output = json.dumps({"error": "ToolTimeoutError", "detail": str(e)})
+            except Exception as e:
+                tool_output = json.dumps({"error": type(e).__name__, "detail": str(e)})
+        elif name == "get_weather_forecast":
+            try:
+                res = tool_call_guard.run(
+                    get_weather_forecast,
+                    tool_name="get_weather_forecast",
                     timeout_seconds=DEFAULT_TOOL_TIMEOUT_SECONDS,
                     **args,
                 )

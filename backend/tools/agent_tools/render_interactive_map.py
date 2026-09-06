@@ -12,7 +12,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from backend.models.agent import RegionNotFoundError, RegionResolution
-from backend.models.intent import ClimateVariable
+from backend.models.intent import ClimateVariable, canonicalize_climate_variable
 from backend.tools.agent_tools.resolve_region import resolve_region
 from backend.tools.boundary_tool import get_centroid, _extract_coords
 
@@ -91,7 +91,11 @@ def render_interactive_map(
         f"reducer='{aggregation_mode}', dates='{start_date}' to '{end_date}'"
     )
 
-    # 1. Variable Validation
+    # 1. Variable Canonicalization & Validation
+    canonical_var = canonicalize_climate_variable(variable)
+    if canonical_var:
+        variable = canonical_var
+
     valid_variables = {v.value for v in ClimateVariable}
     if variable not in valid_variables:
         return {

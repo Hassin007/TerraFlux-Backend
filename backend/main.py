@@ -110,6 +110,15 @@ class FigureRequest(BaseModel):
     climate_grid:    Optional[List[Dict[str, Any]]] = None
 
 
+class ForecastRequest(BaseModel):
+    region_name:     Optional[str]          = None
+    latitude:        Optional[float]        = None
+    longitude:       Optional[float]        = None
+    forecast_days:   int                    = 7
+    country_code:    Optional[str]          = "WLD"
+    admin_level:     int                    = 1
+
+
 @app.get("/health")
 def health():
     return {"status": "ok"}
@@ -734,6 +743,43 @@ async def get_climate_data(req: ClimateRequest):
     """Full climate sampling data pipeline returning structured JSON points and statistics (non-blocking)."""
     status_code, content, headers = await run_in_threadpool(_generate_climate_data_sync, req)
     return JSONResponse(status_code=status_code, content=content, headers=headers)
+
+
+@app.post("/api/weather/forecast")
+async def get_weather_forecast_endpoint(req: ForecastRequest):
+    """Fetch live weather and 7-day weather prediction (non-blocking)."""
+    from backend.tools.agent_tools.get_weather_forecast import get_weather_forecast
+    from backend.tools.openmeteo_client import get_openmeteo_client
+
+    if req.region_name and req.region_name.strip():
+        def _task():
+            return get_weather_forecast(
+                region_name=req.region_name.strip(),
+                forecast_days=req.forecast_days,
+                country_code=req.country_code or "WLD",
+                admin_level=req.admin_level,
+            )
+        result = await run_in_threadpool(_task)
+        if result.get("status") == "error":
+            return JSONResponse(status_code=400, content=result)
+        return JSONResponse(content=result)
+
+    if req.latitude is not None and req.longitude is not None:
+        def _point_task():
+            client = get_openmeteo_client()
+            data = client.fetch_weather_forecast(req.latitude, req.longitude, req.forecast_days)
+            return {
+                "status": "ok",
+                "action": "weather_forecast",
+                "region_name": f"{req.latitude:.2f}°N, {req.longitude:.2f}°E",
+                "lat": req.latitude,
+                "lon": req.longitude,
+                **data,
+            }
+        result = await run_in_threadpool(_point_task)
+        return JSONResponse(content=result)
+
+    return JSONResponse(status_code=400, content={"status": "error", "message": "region_name or latitude/longitude required"})
 
 
 @app.get("/api/agent/usage")

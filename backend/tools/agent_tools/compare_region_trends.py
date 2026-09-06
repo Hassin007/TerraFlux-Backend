@@ -19,6 +19,7 @@ from backend.models.agent import (
     InsufficientDataForTrendError,
     RegionNotFoundError,
 )
+from backend.models.intent import canonicalize_climate_variable
 from backend.tools.agent_tools.resolve_region import resolve_region
 from backend.tools.boundary_tool import get_centroid
 from backend.tools.openmeteo_client import clamp_historical_date
@@ -127,11 +128,15 @@ def compare_region_trends(
         InvalidVariableError: If variable is not supported.
         ValueError: If region_names is empty or start_year > end_year.
     """
-    # 1. Input validation (FR-9, Section 5.3)
+    # 1. Input validation & Canonicalization (FR-9, Section 5.3)
     if not region_names:
         raise ValueError("region_names must not be empty.")
     if start_year > end_year:
         raise ValueError(f"start_year ({start_year}) cannot be after end_year ({end_year}).")
+
+    canonical_var = canonicalize_climate_variable(variable)
+    if canonical_var:
+        variable = canonical_var
 
     var_meta = VARIABLE_METADATA.get(variable)
     if not var_meta:

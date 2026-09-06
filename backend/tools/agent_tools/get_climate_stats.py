@@ -14,7 +14,7 @@ from backend.models.agent import (
 from .resolve_region import resolve_region
 from backend.tools.climate_tool import sample_climate_grid
 from backend.tools.openmeteo_client import clamp_historical_date
-from backend.models.intent import ClimateVariable
+from backend.models.intent import ClimateVariable, canonicalize_climate_variable
 
 logger = logging.getLogger("agent.get_climate_stats")
 
@@ -52,7 +52,8 @@ def get_climate_stats(
         InvalidVariableError        — a requested variable isn't in the supported catalog
         ClimateDataUnavailableError — data fetch failed after all internal retries
     """
-    # Validate variables against the supported ClimateVariable enum
+    # Canonicalize and validate variables against the supported ClimateVariable enum
+    variables = [canonicalize_climate_variable(v) or v for v in variables]
     valid_variables = {var.value for var in ClimateVariable}
     invalid_vars = [var for var in variables if var not in valid_variables]
     if invalid_vars:

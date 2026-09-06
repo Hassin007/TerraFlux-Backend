@@ -42,6 +42,7 @@ STATUS_TEMPLATES = {
     "list_child_regions": "Discovering administrative sub-regions within {parent_region_name}",
     "compare_region_trends": "Analyzing comparative climate trends across {region_count} regions",
     "render_interactive_map": "Configuring interactive WebGIS climate layer for {region_name}",
+    "get_weather_forecast": "Retrieving high-resolution weather forecast for {region_name}",
 }
 
 
@@ -72,6 +73,10 @@ def _format_status_message(tool_name: str, args: Dict[str, Any]) -> str:
         )
     elif tool_name == "render_interactive_map":
         return STATUS_TEMPLATES["render_interactive_map"].format(
+            region_name=args.get("region_name") or "region"
+        )
+    elif tool_name == "get_weather_forecast":
+        return STATUS_TEMPLATES["get_weather_forecast"].format(
             region_name=args.get("region_name") or "region"
         )
     return f"Processing analysis task"
@@ -236,6 +241,7 @@ async def run_agent_streaming(
     figures: List[Dict[str, str]] = []
     warnings: List[str] = []
     map_action: Optional[Dict[str, Any]] = None
+    forecast_data: Optional[Dict[str, Any]] = None
     accumulated_thoughts: List[str] = []
     processed_tool_ids = set()
     processed_ai_ids = set()
@@ -399,6 +405,10 @@ async def run_agent_streaming(
                                             if tool_name == "render_interactive_map" and parsed.get("status") == "ok":
                                                 map_action = parsed
 
+                                            # If weather forecast fetched, capture forecast_data payload
+                                            if tool_name == "get_weather_forecast" and parsed.get("action") == "weather_forecast":
+                                                forecast_data = parsed
+
                 # Subcase B2: Direct graph state dict (e.g. from stream_mode="values" or direct mock state returns)
                 elif "messages" in chunk:
                     messages = chunk.get("messages", []) if isinstance(chunk.get("messages"), list) else []
@@ -471,6 +481,9 @@ async def run_agent_streaming(
                                     if tool_name == "render_interactive_map" and parsed.get("status") == "ok":
                                         map_action = parsed
 
+                                    if tool_name == "get_weather_forecast" and parsed.get("action") == "weather_forecast":
+                                        forecast_data = parsed
+
         # ── Step 5: Extract final answer and record turn in server state (FR-5) ─
         final_answer = ""
         if last_aimessage and last_aimessage.content:
@@ -492,6 +505,7 @@ async def run_agent_streaming(
             "type": "result",
             "answer": final_answer,
             "map_action": map_action,
+            "forecast": forecast_data,
             "thoughts": accumulated_thoughts,
             "figures": figures,
             "warnings": warnings,

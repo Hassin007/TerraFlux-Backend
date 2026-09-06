@@ -27,6 +27,7 @@ from backend.models.agent import (
     FigureRenderError,
     FigureResult,
 )
+from backend.models.intent import canonicalize_climate_variable
 from .resolve_region import resolve_region
 from backend.tools.boundary_tool import get_centroid
 from backend.tools.openmeteo_client import clamp_historical_date
@@ -99,7 +100,11 @@ def render_figure(
             f"Supported figure types are: {sorted(SUPPORTED_FIGURE_TYPES)}"
         )
 
-    # ── Step 2: Validate variable ────────────────────────────────────────
+    # ── Step 2: Canonicalize and Validate variable ───────────────────────
+    canonical_var = canonicalize_climate_variable(variable)
+    if canonical_var:
+        variable = canonical_var
+
     if variable not in VARIABLE_METADATA:
         valid_vars = sorted(VARIABLE_METADATA.keys())
         raise InvalidVariableError(
