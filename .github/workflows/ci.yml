@@ -52,6 +52,17 @@ jobs:
           persist-credentials: false
       - name: Build the production image
         run: docker build -t terraflux-backend:ci .
+      - name: Verify the HTTP package namespaces
+        run: |
+          docker run --rm -i --entrypoint python terraflux-backend:ci - <<'PY'
+          from importlib.metadata import distribution
+
+          fork_files = distribution("urllib3-future").files
+          assert fork_files, "urllib3-future installation metadata is missing"
+          assert not any(
+              path.parts[0] in {"urllib3", "urllib3_future.pth"} for path in fork_files
+          ), "urllib3-future must not install into the upstream urllib3 namespace"
+          PY
       - name: Check the production server
         run: |
           docker run -d --name terraflux-ci-backend -p 127.0.0.1:8000:8000 terraflux-backend:ci
