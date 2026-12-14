@@ -1,6 +1,7 @@
 """Verify Firebase identity and enforce TerraFlux's invite list."""
 
 import json
+import logging
 from dataclasses import dataclass
 from threading import Lock
 from typing import Annotated
@@ -23,6 +24,7 @@ class Account:
 bearer = HTTPBearer(auto_error=False)
 _app_lock = Lock()
 _app_name = "terraflux-auth"
+logger = logging.getLogger(__name__)
 
 
 def firebase_app():
@@ -57,7 +59,8 @@ def require_account(
     except (auth.InvalidIdTokenError, auth.RevokedIdTokenError, auth.UserDisabledError,
             auth.UserNotFoundError):
         raise HTTPException(401, "Sign in again to continue.", headers={"WWW-Authenticate": "Bearer"}) from None
-    except (ValueError, OSError, GoogleAuthError, exceptions.FirebaseError):
+    except (ValueError, OSError, GoogleAuthError, exceptions.FirebaseError) as exc:
+        logger.warning("Firebase sign-in verification unavailable (%s)", type(exc).__name__)
         raise HTTPException(503, "Sign-in verification is unavailable.") from None
 
     email = (claims.get("email") or "").strip().casefold()

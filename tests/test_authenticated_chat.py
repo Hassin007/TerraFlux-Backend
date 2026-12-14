@@ -66,6 +66,20 @@ def test_public_and_invite_only_routes(authenticated_client):
     assert response.json() == {"uid": "alice", "email": "alice@example.test"}
 
 
+def test_sign_in_provider_outage_stays_closed_and_logs_error_type(authenticated_client, monkeypatch, caplog):
+    def verify(*args, **kwargs):
+        raise OSError("private provider diagnostics")
+
+    monkeypatch.setattr(workspace_auth.auth, "verify_id_token", verify)
+
+    response = authenticated_client.get("/api/auth/me", headers=headers())
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Sign-in verification is unavailable."}
+    assert "Firebase sign-in verification unavailable (OSError)" in caplog.text
+    assert "private provider diagnostics" not in caplog.text
+
+
 def test_failed_mongo_admission_does_not_start_generation(authenticated_client, monkeypatch):
     class UnavailableHistory:
         async def begin(self, *args, **kwargs):
