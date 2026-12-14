@@ -356,6 +356,59 @@ def get_tile_url(image: ee.Image, visualization: dict) -> str:
     return map_id_dict["tile_fetcher"].url_format
 
 
+def build_boundary_climate_image(boundary, variable, start_date, end_date, aggregation_mode):
+    return build_climate_image(
+        geometry_from_geojson(boundary), variable, start_date, end_date,
+        aggregation_mode=aggregation_mode, bbox_only=False,
+    )
+
+
+def fetch_map_surface(boundary, bounds, variable, start_date, end_date, aggregation_mode):
+    """Request a bounded numeric image of the same clipped composite used by map tiles."""
+    import hashlib
+    import json
+    import numpy as np
+    from backend.tools.map_surface import MapSurface
+
+    west, south, east, north = bounds
+    dx, dy = east - west, north - south
+    if not (dx > 0 and dy > 0) or variable not in GEE_SUPPORTED_VARIABLES:
+        raise ValueError("Unsupported Earth Engine map bounds or variable.")
+
+    width, height = (max(32, round(640 * span / max(dx, dy))) for span in (dx, dy))
+    identity = hashlib.sha256(json.dumps(
+        [boundary, bounds, variable, start_date, end_date, aggregation_mode, width, height],
+        sort_keys=True, separators=(",", ":"),
+    ).encode()).hexdigest()
+    cache_key = f"gee_map_surface_v1:{identity}"
+    cached = _cache.get(cache_key)
+    if cached is not None:
+        return MapSurface(cached, bounds, "gee_tiles")
+    if not get_gee_client().is_available():
+        raise RuntimeError("Earth Engine is unavailable.")
+
+    image = build_boundary_climate_image(boundary, variable, start_date, end_date, aggregation_mode).rename("value")
+    expression = image.addBands(image.mask().rename("valid")).unmask(0, sameFootprint=False)
+    pixels = ee.data.computePixels({
+        "expression": expression,
+        "fileFormat": "NUMPY_NDARRAY",
+        "bandIds": ["value", "valid"],
+        "grid": {
+            "crsCode": "EPSG:4326",
+            "dimensions": {"width": width, "height": height},
+            "affineTransform": {
+                "scaleX": dx / width, "scaleY": -dy / height,
+                "translateX": west, "translateY": north, "shearX": 0, "shearY": 0,
+            },
+        },
+    })
+    values = np.ma.masked_invalid(np.ma.masked_array(pixels["value"], mask=pixels["valid"] <= 0))
+    if not values.count():
+        raise ValueError("Earth Engine returned no valid pixels for this map.")
+    _cache.set(cache_key, values, expire=5400)
+    return MapSurface(values, bounds, "gee_tiles")
+
+
 def get_region_stats(image: ee.Image, geometry: ee.Geometry) -> dict:
     """Computes exact zonal reduction statistics over a polygon geometry."""
     reducer = (

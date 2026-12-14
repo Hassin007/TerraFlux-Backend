@@ -3,6 +3,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 import asyncio
 import unicodedata
+from datetime import date
 from urllib.parse import quote
 
 import matplotlib
@@ -16,7 +17,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from typing import Optional, List, Dict, Any, Literal
 import requests, logging
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, suppress
 
 from backend.config import settings
 from backend.auth import SignedInAccount, require_account
@@ -138,6 +139,7 @@ class FigureRequest(BaseModel):
     climate_grid:    Optional[List[Dict[str, Any]]] = None
     aggregation_mode: Literal["mean", "max", "min"] = "mean"
     map_color_scale: MapColorScale | None = None
+    map_layer: Literal["gee_tiles", "canvas_sampling"] | None = None
 
 
 class ForecastRequest(BaseModel):
@@ -557,11 +559,16 @@ def _generate_climate_data_sync(req: ClimateRequest) -> tuple[int, dict, dict]:
     return 200, response_data, headers
 
 
-def _prepare_figure_and_render_sync(req: FigureRequest) -> tuple[plt.Figure, dict]:
+@contextmanager
+def _prepare_figure_and_render_sync(req: FigureRequest):
     """Synchronous figure rendering pipeline executed in background thread pool."""
     from tools.boundary_tool import get_boundary, get_centroid
     from backend.visualization import render_figure_by_type
+    from backend.visualization.common.export import MATPLOTLIB_RENDER_LOCK
     from backend.visualization.data import ClimateBaselineError
+
+    is_map = req.figure_type in {"spatial_map", "temperature_map", "precipitation_map", "anomaly_map"}
+    map_layer = req.map_layer if is_map else None
 
     region_name = (req.region_name or "").strip()
     if not region_name:
@@ -574,7 +581,7 @@ def _prepare_figure_and_render_sync(req: FigureRequest) -> tuple[plt.Figure, dic
     clean_osm_id = (req.osm_id or "").strip() or None
     clean_osm_type = (req.osm_type or "").strip() or None
 
-    if lat is None or lon is None or req.figure_type in ["spatial_map", "temperature_map", "precipitation_map", "anomaly_map"]:
+    if lat is None or lon is None or is_map:
         try:
             boundary, _ = get_boundary(
                 region_name=region_name,
@@ -598,28 +605,53 @@ def _prepare_figure_and_render_sync(req: FigureRequest) -> tuple[plt.Figure, dic
         lon = 69.3451
 
     climate_grid = None
-    if req.start_date and req.end_date:
-        from tools.openmeteo_client import clamp_historical_date
-        start_d, end_d = clamp_historical_date(req.start_date, req.end_date)
-        time_label = f"{start_d}  →  {end_d}"
+    surface = None
+    start_d = req.start_date or f"{req.start_year}-01-01"
+    end_d = req.end_date or f"{req.end_year}-12-31"
+    if map_layer:
+        try:
+            start, end = date.fromisoformat(start_d), date.fromisoformat(end_d)
+            if start > end:
+                raise ValueError("Invalid date order")
+            start_d, end_d = start.isoformat(), end.isoformat()
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="A valid map date range is required.") from exc
     else:
         from tools.openmeteo_client import clamp_historical_date
-        start_d, end_d = clamp_historical_date(
-            f"{req.start_year}-01-01",
-            f"{req.end_year}-12-31" if req.start_year != req.end_year else f"{req.start_year}-12-31"
-        )
+        from tools.climate_router import get_routing_decision
+
+        start_d, end_d = clamp_historical_date(start_d, end_d)
+        decision = get_routing_decision(start_d, end_d, [req.variable])
+        if decision.get("engine") == "unsupported":
+            raise HTTPException(status_code=400, detail=decision.get("reason", "Variable unsupported for multi-decadal query."))
+
+    if is_map or (req.start_date and req.end_date):
+        start, end = date.fromisoformat(start_d), date.fromisoformat(end_d)
+        time_label = f"{start.day} {start:%b %Y} — {end.day} {end:%b %Y}" if is_map else f"{start_d}  →  {end_d}"
+    else:
         time_label = f"{req.start_year}–{req.end_year}" if req.start_year != req.end_year else f"{req.start_year}"
 
-    # Validate multi-decadal variable compatibility
-    from tools.climate_router import get_routing_decision
-    decision = get_routing_decision(start_d, end_d, [req.variable])
-    if decision.get("engine") == "unsupported":
-        raise HTTPException(
-            status_code=400,
-            detail=decision.get("reason", "Variable unsupported for multi-decadal query.")
-        )
+    if map_layer:
+        from backend.tools.map_surface import boundary_geometry, interpolate_canvas_samples
 
-    if req.figure_type in ["spatial_map", "temperature_map", "precipitation_map", "anomaly_map"]:
+        geometry = boundary_geometry(boundary or {})
+        if geometry.is_empty:
+            raise HTTPException(status_code=422, detail="The selected map boundary is unavailable. Reload the map and try again.")
+        if map_layer == "gee_tiles":
+            from tools.gee_climate import fetch_map_surface
+
+            try:
+                surface = fetch_map_surface(boundary, geometry.bounds, req.variable, start_d, end_d, req.aggregation_mode)
+            except Exception as exc:
+                logger.warning("Earth Engine saved map surface failed", exc_info=True)
+                raise HTTPException(status_code=503, detail="The Earth Engine map layer could not be retrieved. Try saving the map again.") from exc
+        else:
+            climate_grid = req.climate_grid or []
+            try:
+                surface = interpolate_canvas_samples(geometry, climate_grid)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail="The selected map has insufficient samples. Reload the climate layer and try again.") from exc
+    elif is_map:
         if req.climate_grid and len(req.climate_grid) >= 3:
             logger.info(f"Re-using client-provided climate_grid points ({len(req.climate_grid)} points) for spatial map figure.")
             climate_grid = req.climate_grid
@@ -654,29 +686,6 @@ def _prepare_figure_and_render_sync(req: FigureRequest) -> tuple[plt.Figure, dic
     if req.baseline_period and req.figure_type in ["anomaly", "heatmap"]:
         time_label += f" (Baseline: {req.baseline_period})"
 
-    try:
-        fig = render_figure_by_type(
-            figure_type=req.figure_type,
-            region_name=region_name,
-            latitude=lat,
-            longitude=lon,
-            variable=req.variable,
-            start_year=req.start_year,
-            end_year=req.end_year,
-            baseline_period=req.baseline_period,
-            preset=req.preset,
-            theme=req.theme,
-            boundary_geojson=boundary,
-            climate_grid=climate_grid,
-            admin_level=req.admin_level,
-            time_label=time_label,
-            vmin=req.vis_min,
-            vmax=req.vis_max,
-            map_color_scale=req.map_color_scale,
-        )
-    except ClimateBaselineError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-
     meta = {
         "region_name": region_name,
         "figure_type": req.figure_type,
@@ -686,7 +695,37 @@ def _prepare_figure_and_render_sync(req: FigureRequest) -> tuple[plt.Figure, dic
         "baseline_period": req.baseline_period,
         "preset": req.preset,
     }
-    return fig, meta
+    if is_map:
+        meta.update(start_date=start_d, end_date=end_d, map_layer=map_layer)
+    with MATPLOTLIB_RENDER_LOCK:
+        try:
+            fig = render_figure_by_type(
+                figure_type=req.figure_type,
+                region_name=region_name,
+                latitude=lat,
+                longitude=lon,
+                variable=req.variable,
+                start_year=req.start_year,
+                end_year=req.end_year,
+                baseline_period=req.baseline_period,
+                preset=req.preset,
+                theme=req.theme,
+                boundary_geojson=boundary,
+                climate_grid=climate_grid,
+                admin_level=req.admin_level,
+                time_label=time_label,
+                vmin=req.vis_min,
+                vmax=req.vis_max,
+                map_color_scale=req.map_color_scale,
+                map_surface=surface,
+                aggregation_mode=req.aggregation_mode,
+            )
+        except ClimateBaselineError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        try:
+            yield fig, meta
+        finally:
+            plt.close(fig)
 
 
 @workspace.get("/figure/catalog")
@@ -700,16 +739,11 @@ def get_figure_catalog():
 async def preview_figure(req: FigureRequest):
     """Generates a fast base64 preview image for Figure Builder UI."""
     from backend.visualization import export_figure_to_base64
-    from backend.visualization.common.export import MATPLOTLIB_RENDER_LOCK
 
     def _task():
-        with MATPLOTLIB_RENDER_LOCK:
-            fig, meta = _prepare_figure_and_render_sync(req)
-            try:
-                b64 = export_figure_to_base64(fig, format_type="png", dpi=140)
-                return {"status": "success", "image_base64": b64, "metadata": meta}
-            finally:
-                plt.close(fig)
+        with _prepare_figure_and_render_sync(req) as (fig, meta):
+            b64 = export_figure_to_base64(fig, format_type="png", dpi=140)
+            return {"status": "success", "image_base64": b64, "metadata": meta}
 
     result = await run_in_threadpool(_task)
     return JSONResponse(content=result)
@@ -719,7 +753,6 @@ async def preview_figure(req: FigureRequest):
 async def export_figure(req: FigureRequest):
     """Generates and streams the publication-grade file (PNG, SVG, PDF)."""
     from backend.visualization import export_figure_to_buffer
-    from backend.visualization.common.export import MATPLOTLIB_RENDER_LOCK
 
     def _task():
         fmt = (req.format or "png").lower().strip()
@@ -731,13 +764,9 @@ async def export_figure(req: FigureRequest):
             if fmt not in ["png", "svg", "pdf"]:
                 fmt = "png"
 
-        with MATPLOTLIB_RENDER_LOCK:
-            fig, meta = _prepare_figure_and_render_sync(req)
-            try:
-                buf = export_figure_to_buffer(fig, format_type=fmt, dpi=req.dpi)
-                return buf.getvalue(), fmt, meta
-            finally:
-                plt.close(fig)
+        with _prepare_figure_and_render_sync(req) as (fig, meta):
+            buf = export_figure_to_buffer(fig, format_type=fmt, dpi=req.dpi)
+            return buf.getvalue(), fmt, meta
 
     content_bytes, fmt, meta = await run_in_threadpool(_task)
 

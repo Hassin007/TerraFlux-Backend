@@ -24,10 +24,9 @@ try:
         get_gee_client,
         GEE_SUPPORTED_VARIABLES,
         DATASET,
-        build_climate_image,
+        build_boundary_climate_image,
         get_tile_url,
         vis_params,
-        geometry_from_geojson,
         _cache,
     )
 except ImportError:
@@ -35,10 +34,9 @@ except ImportError:
         get_gee_client,
         GEE_SUPPORTED_VARIABLES,
         DATASET,
-        build_climate_image,
+        build_boundary_climate_image,
         get_tile_url,
         vis_params,
-        geometry_from_geojson,
         _cache,
     )
 
@@ -220,16 +218,7 @@ def _fetch_gee_tiles_sync(req: GEETileRequest) -> dict:
         raise HTTPException(status_code=404, detail=f"No boundary found for '{req.region_name}'.")
 
     try:
-        geom = geometry_from_geojson(boundary)
-        # Strict polygon clipping with local Shapely simplification: clips heatmap strictly inside national borders with zero spillover
-        image = build_climate_image(
-            geom,
-            req.variable,
-            req.start_date,
-            req.end_date,
-            aggregation_mode=agg_mode,
-            bbox_only=False,
-        )
+        image = build_boundary_climate_image(boundary, req.variable, req.start_date, req.end_date, agg_mode)
         visualization = vis_params(req.variable, custom_min=req.vis_min, custom_max=req.vis_max)
         tile_url = get_tile_url(image, visualization)
         palette = visualization["palette"]

@@ -1,31 +1,231 @@
-"""
-Universal publication-grade spatial map generation module using Matplotlib, Cartopy, and GeoPandas.
-Renders high-resolution vector and raster maps with dynamic variable styling, colorbar legend,
-and automatic ADM1 internal boundary line overlays for country-level maps.
-"""
+"""Render publication maps using the saved climate surface and a shared color scale."""
 
-import matplotlib.pyplot as plt
-import matplotlib as mpl
-import numpy as np
+import logging
+from functools import lru_cache
+
 import cartopy.crs as ccrs
 import cartopy.feature as cfeature
-from shapely.geometry import shape, MultiPolygon, Polygon
+import matplotlib as mpl
+import matplotlib.patheffects as path_effects
+import matplotlib.pyplot as plt
+import numpy as np
+from cartopy.io import shapereader
+from cartopy.mpl.path import shapely_to_path
+from matplotlib.lines import Line2D
+from matplotlib.patches import FancyBboxPatch
+from matplotlib.textpath import TextPath
+from matplotlib.transforms import BboxTransformTo
+from shapely import contains_xy, orient_polygons
+from shapely.geometry import LineString, box
 from shapely.ops import unary_union
-from scipy.interpolate import griddata
-from typing import Dict, Any, Optional, List, Tuple
-import os
+from scipy.interpolate import Rbf, griddata
+from scipy.ndimage import gaussian_filter
 
 from backend.models.map_scale import MapColorScale
+from backend.tools.map_surface import MapSurface, boundary_geometry
 
-from ..common.theme import apply_figure_theme, get_theme
-from ..common.labels import get_variable_info, format_header_banner, format_footer_banner
+from ..common.frame import load_brand_assets
+from ..common.labels import format_footer_banner, get_variable_info
 from ..common.presets import get_preset_figsize
-from ..common.frame import draw_inner_card
+from ..common.theme import get_theme
+
+
+logger = logging.getLogger(__name__)
+MAP_PANEL = (0.026, 0.099, 0.835, 0.702)
+LEGEND_PANEL = (0.876, 0.099, 0.098, 0.702)
+
+
+def _fit_text(fig, text, size, width, weight="normal"):
+    path = TextPath((0, 0), text, size=size, prop={"weight": weight})
+    required = path.get_extents().width
+    return size * min(1, fig.get_figwidth() * 72 * width / required) if required > 0 else size
+
+
+def _draw_header(fig, title, region_name, time_label, aggregation_mode, theme, scale, dark):
+    asset = load_brand_assets().get("white_tf" if dark else "tf_mark")
+    if asset is not None:
+        logo_width = 0.048
+        logo = fig.add_axes((0.026, 0.923, logo_width, 0.053))
+        logo.imshow(asset)
+        logo.set_axis_off()
+    fig.text(0.079, 0.949, "TERRAFLUX", size=13.5 * scale, weight="bold",
+             color=theme["text_color"], va="center")
+    fig.text(0.216, 0.949, "│   PLANETARY INTELLIGENCE", size=9 * scale,
+             color=theme["subtitle_color"], va="center")
+
+    fig.text(0.026, 0.884, title, size=_fit_text(fig, title, 26 * scale, 0.948, "bold"),
+             weight="bold", color=theme["text_color"], va="center")
+    metadata = f"{region_name}   │   {time_label}"
+    fig.text(0.026, 0.830, metadata, size=_fit_text(fig, metadata, 12.5 * scale, 0.948),
+             color=theme["subtitle_color"], va="center")
+    fig.add_artist(Line2D([0.026, 0.974], [0.813, 0.813], transform=fig.transFigure,
+                          color=theme["border_color"], linewidth=0.65))
+
+    reducer = {"min": "Lowest minimum", "max": "Peak maximum"}.get(aggregation_mode)
+    if reducer:
+        fig.text(0.969, 0.949, reducer, size=9.5 * scale, va="center", ha="right",
+                 color="#d1fae5" if dark else "#215548",
+                 bbox={"boxstyle": "round,pad=0.45,rounding_size=0.8",
+                       "facecolor": "#173f37" if dark else "#e4eee3",
+                       "edgecolor": "#4a7867" if dark else "#bad2bc", "linewidth": 0.65})
+
+
+def _focus_geometry(geometry, points):
+    # Keep the existing regional focus for countries with outlying territories.
+    if geometry.geom_type != "MultiPolygon":
+        return geometry
+    parts = list(geometry.geoms)
+    sample_lons = [lon for lon, _, _ in points]
+    sample_lats = [lat for _, lat, _ in points]
+    west, _, east, _ = geometry.bounds
+    if east - west > 180:
+        groups = [[part for part in parts if part.bounds[0] >= 0],
+                  [part for part in parts if part.bounds[2] <= 0]]
+        if sample_lons:
+            chosen = groups[0 if np.mean(sample_lons) >= 0 else 1]
+        else:
+            chosen = max(groups, key=lambda group: sum(part.area for part in group))
+        if chosen:
+            return unary_union(chosen)
+    elif sample_lons and sample_lats and east - west > 60 and np.ptp(sample_lons) < (east - west) * 0.75:
+        samples = box(min(sample_lons) - 2, min(sample_lats) - 2, max(sample_lons) + 2, max(sample_lats) + 2)
+        chosen = [part for part in parts if part.intersects(samples)]
+        if chosen:
+            return unary_union(chosen)
+    return geometry
+
+
+def _fit_extent(bounds, aspect):
+    west, south, east, north = bounds
+    width = max(east - west, 0.01) * 1.18
+    height = max(north - south, 0.01) * 1.18
+    width, height = min(360, max(width, height * aspect)), min(180, max(height, width / aspect))
+    left = np.clip((west + east - width) / 2, -180, 180 - width)
+    bottom = np.clip((south + north - height) / 2, -90, 90 - height)
+    return left, left + width, bottom, bottom + height
+
+
+@lru_cache(maxsize=1)
+def _country_records():
+    reader = shapereader.Reader(shapereader.natural_earth("110m", "cultural", "admin_0_countries"))
+    try:
+        return tuple((record.attributes["NAME"], record.geometry) for record in reader.records())
+    finally:
+        reader.close()
+
+
+def _add_place_labels(ax, projection, extent, geometry, region_name, admin_level, scale, dark):
+    west, east, south, north = extent
+    viewport = box(west, south, east, north)
+    region = max(geometry.geoms, key=lambda part: part.area) if geometry.geom_type == "MultiPolygon" else geometry
+    center = region.representative_point()
+    if region.area / viewport.area > 0.045:
+        label = " ".join(region_name.upper())
+        row = region.intersection(LineString([(west, center.y), (east, center.y)]))
+        segments = row.geoms if hasattr(row, "geoms") else [row]
+        segment = next((part for part in segments if part.length and part.distance(center) < 1e-8), None)
+        if segment is not None:
+            point = segment.interpolate(0.5, normalized=True)
+            width = 0.88 * MAP_PANEL[2] * segment.length / (east - west)
+            size = _fit_text(ax.figure, label, 10 * scale, width, "bold")
+            if size >= 5.5 * scale:
+                ax.text(point.x, point.y, label, transform=projection, color="#f8fafc" if dark else "#142536",
+                        size=size, weight="bold", ha="center", va="center", clip_on=True, zorder=9,
+                        path_effects=[path_effects.withStroke(linewidth=1.3, foreground="#17273790" if dark else "#fffaf28c")])
+
+    if admin_level != 0:
+        return
+    try:
+        candidates = []
+        for name, country in _country_records():
+            if country.intersects(viewport):
+                visible = country.intersection(viewport).difference(geometry)
+                if visible.area > viewport.area * 0.035 and not country.covers(center):
+                    candidates.append((visible.area, name, visible.representative_point()))
+    except Exception:
+        logger.warning("Country labels unavailable", exc_info=True)
+        return
+
+    for _, name, point in sorted(candidates, key=lambda entry: entry[0], reverse=True)[:4]:
+        if not west + (east - west) * 0.07 < point.x < east - (east - west) * 0.07:
+            continue
+        if not south + (north - south) * 0.08 < point.y < north - (north - south) * 0.08:
+            continue
+        ax.text(point.x, point.y, " ".join(name.upper()), transform=projection,
+                color="#a6b6c5" if dark else "#687074", ha="center", va="center",
+                size=8 * scale, clip_on=True, zorder=8)
+
+
+def _legacy_samples(points, variable):
+    samples = []
+    for point in points:
+        try:
+            value = point.get("values", {}).get(variable) if isinstance(point.get("values"), dict) else None
+            if value is None:
+                value = point.get(variable)
+            if value is None and variable in (point.get("summary") or {}):
+                value = point["summary"][variable].get("mean")
+            if value is None and variable in (point.get("daily") or {}):
+                observations = [item for item in point["daily"][variable] if item is not None]
+                value = np.mean(observations) if observations else None
+            if value is None:
+                value = point.get("value", point.get("val"))
+            sample = (float(point["lon"]), float(point["lat"]), float(value))
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        if np.isfinite(sample).all():
+            samples.append(sample)
+    return samples
+
+
+def _draw_legacy_surface(ax, projection, geometry, samples, cmap, norm, fixed_scale):
+    lon, lat, values = np.asarray(samples).T
+    west, south, east, north = geometry.bounds
+    grid_lon, grid_lat = np.meshgrid(np.linspace(west, east, 120), np.linspace(south, north, 120))
+    try:
+        surface = Rbf(lon, lat, values, function="multiquadric", smooth=0.1)(grid_lon, grid_lat)
+    except (ValueError, np.linalg.LinAlgError):
+        try:
+            surface = griddata((lon, lat), values, (grid_lon, grid_lat), method="linear")
+        except (ValueError, RuntimeError):
+            surface = np.full_like(grid_lon, np.nan)
+        missing = np.isnan(surface)
+        if missing.any():
+            surface[missing] = griddata((lon, lat), values, (grid_lon[missing], grid_lat[missing]), method="nearest")
+    masked = np.ma.masked_where(~contains_xy(geometry, grid_lon, grid_lat), gaussian_filter(surface, sigma=1.0))
+    return ax.contourf(
+        grid_lon, grid_lat, masked, cmap=cmap, norm=norm,
+        levels=np.linspace(norm.vmin, norm.vmax, 256 if fixed_scale else 25),
+        extend="both", transform=projection, zorder=2,
+    )
+
+
+def _draw_scale(fig, cmap, norm, unit, map_color_scale, theme, dark, scale, legacy):
+    card = FancyBboxPatch(
+        LEGEND_PANEL[:2], *LEGEND_PANEL[2:], transform=fig.transFigure,
+        boxstyle="round,pad=0,rounding_size=0.013", facecolor="#141d2b" if dark else "#f1f1ed",
+        edgecolor=theme["border_color"] if dark else "#e5e5df", linewidth=0.7,
+    )
+    fig.add_artist(card)
+    cax = fig.add_axes((0.901, 0.175, 0.020, 0.530), zorder=2)
+    cbar = fig.colorbar(mpl.cm.ScalarMappable(norm=norm, cmap=cmap), cax=cax, extend="both" if legacy else "neither")
+    cbar.outline.set_edgecolor(theme["dim_color"])
+    cbar.outline.set_linewidth(0.55)
+    cax.set_title(unit, fontsize=14 * scale, color=theme["text_color"], pad=10 * scale, weight="bold")
+    cax.tick_params(axis="y", colors=theme["text_color"], labelsize=9.5 * scale,
+                    length=3 * scale, width=0.6, pad=3 * scale)
+    if map_color_scale:
+        ticks = [stop for stop in map_color_scale.stops if stop.show_tick]
+        if ticks:
+            cbar.set_ticks([stop.value for stop in ticks], labels=[stop.label or f"{stop.value:g}" for stop in ticks])
+    else:
+        cbar.locator = mpl.ticker.MaxNLocator(nbins=6)
+        cbar.update_ticks()
 
 
 def plot_spatial_climate_map(
-    boundary_geojson: Dict[str, Any],
-    climate_grid: Optional[List[Dict[str, Any]]] = None,
+    boundary_geojson: dict,
+    climate_grid: list[dict] | None = None,
     variable: str = "temperature_2m_mean",
     region_name: str = "Region",
     time_label: str = "Historical Period",
@@ -33,357 +233,92 @@ def plot_spatial_climate_map(
     preset: str = "presentation_16_9",
     theme_name: str = "publication_light",
     show_adm1_lines: bool = True,
-    vmin: Optional[float] = None,
-    vmax: Optional[float] = None,
+    vmin: float | None = None,
+    vmax: float | None = None,
     map_color_scale: MapColorScale | None = None,
+    map_surface: MapSurface | None = None,
+    aggregation_mode: str = "mean",
 ) -> plt.Figure:
-    """
-    Renders a publication-grade spatial map matching the exact layout requirements.
-    
-    Layout features:
-      - Variable — Region Header with Date subtitle
-      - Clipped boundary raster / interpolated climate surface
-      - ADM1 internal division lines for country level (admin_level=0)
-      - Side colorbar with units (°C, mm, km/h, etc.)
-      - Metadata footer (Data: ERA5, Source: ECMWF, Projection: WGS84, Generated Date)
-    """
     figsize, dpi, font_scale = get_preset_figsize(preset)
-    
-    # Projection: PlateCarree (WGS84)
+    scale = min(font_scale, figsize[0] / 9, figsize[1] / 5.3)
+    theme = get_theme(theme_name)
+    dark = theme_name == "dark_modern"
+    fig = plt.figure(figsize=figsize, dpi=dpi, facecolor=theme["bg_color"] if dark else "#faf8f3")
     proj = ccrs.PlateCarree()
-    
-    # Create Figure with custom grid layout: [Map Area (0.75)] | [Colorbar Area (0.05)]
-    fig = plt.figure(figsize=figsize, dpi=dpi)
-    
-    # Calculate bounds from GeoJSON
-    geoms = []
-    if "features" in boundary_geojson:
-        for f in boundary_geojson["features"]:
-            g = shape(f["geometry"])
-            if g.is_valid and not g.is_empty:
-                geoms.append(g)
-    elif "geometry" in boundary_geojson:
-        g = shape(boundary_geojson["geometry"])
-        if g.is_valid:
-            geoms.append(g)
-            
-    if not geoms:
-        # Fallback empty figure
-        ax = fig.add_subplot(1, 1, 1)
+    geometry = boundary_geometry(boundary_geojson)
+
+    if geometry.is_empty:
+        ax = fig.add_subplot()
         ax.text(0.5, 0.5, "No valid boundary polygon available", ha="center", va="center")
         return fig
 
-    poly_union = unary_union(geoms)
+    samples = _legacy_samples(climate_grid or [], variable)
+    focus = _focus_geometry(geometry, samples)
+    aspect = figsize[0] * MAP_PANEL[2] / (figsize[1] * MAP_PANEL[3])
+    extent = _fit_extent(focus.bounds, aspect)
+    ax = fig.add_axes(MAP_PANEL, projection=proj, facecolor="#182938" if dark else "#e4edf0")
+    ax.set_extent(extent, crs=proj)
+    rounded = FancyBboxPatch((0, 0), 1, 1, boxstyle="round,pad=0,rounding_size=0.012")
+    ax.set_boundary(BboxTransformTo(ax.viewLim).transform_path(rounded.get_path()))
+    ax.spines["geo"].set_edgecolor(theme["border_color"] if dark else "#d8dad4")
+    ax.spines["geo"].set_linewidth(0.85)
 
-    # Resolve focused bounds for trans-hemispheric / antimeridian geometries (e.g., USA, Russia, Fiji, NZ)
-    focus_geom = poly_union
-    if hasattr(poly_union, "geoms"):
-        total_area = poly_union.area
-        significant = [g for g in poly_union.geoms if (total_area == 0 or (g.area / total_area) >= 0.0005)]
-        if not significant:
-            significant = list(poly_union.geoms)
+    ax.add_feature(cfeature.LAND, facecolor="#23313b" if dark else "#f3f0e8", zorder=1)
+    context_edge = "#627282" if dark else "#a8aeae"
+    ax.add_feature(cfeature.COASTLINE, linewidth=0.43, edgecolor=context_edge, zorder=3)
+    ax.add_feature(cfeature.BORDERS, linewidth=0.47, edgecolor=context_edge, zorder=3)
+    if show_adm1_lines and admin_level <= 1:
+        adm1 = cfeature.NaturalEarthFeature("cultural", "admin_1_states_provinces_lines", "10m", facecolor="none")
+        ax.add_feature(adm1, edgecolor=context_edge, linewidth=0.38, alpha=0.6, linestyle=":", zorder=4)
 
-        raw_minx, raw_miny, raw_maxx, raw_maxy = poly_union.bounds
-        if (raw_maxx - raw_minx) > 180.0:
-            # Crosses anti-meridian — split into positive vs negative longitude groups
-            pos_geoms = [g for g in significant if g.bounds[0] >= 0]
-            neg_geoms = [g for g in significant if g.bounds[2] <= 0]
-
-            # If climate grid points exist, prioritize the hemisphere containing the data
-            if climate_grid and len(climate_grid) >= 3:
-                grid_lons = [float(pt["lon"]) for pt in climate_grid if pt.get("lon") is not None]
-                if grid_lons:
-                    avg_lon = float(np.mean(grid_lons))
-                    chosen_geoms = pos_geoms if avg_lon >= 0 else neg_geoms
-                else:
-                    pos_area = sum(g.area for g in pos_geoms)
-                    neg_area = sum(g.area for g in neg_geoms)
-                    chosen_geoms = pos_geoms if pos_area >= neg_area else neg_geoms
-            else:
-                pos_area = sum(g.area for g in pos_geoms)
-                neg_area = sum(g.area for g in neg_geoms)
-                chosen_geoms = pos_geoms if pos_area >= neg_area else neg_geoms
-
-            if chosen_geoms:
-                focus_geom = unary_union(chosen_geoms)
-
-    min_lon, min_lat, max_lon, max_lat = focus_geom.bounds
-
-    # If climate grid points are provided, clamp/focus to data extent + landmass
-    if climate_grid and len(climate_grid) >= 3:
-        pts_valid_lons = [float(pt["lon"]) for pt in climate_grid if pt.get("lon") is not None]
-        pts_valid_lats = [float(pt["lat"]) for pt in climate_grid if pt.get("lat") is not None]
-        if pts_valid_lons and pts_valid_lats:
-            g_minx, g_maxx = min(pts_valid_lons), max(pts_valid_lons)
-            g_miny, g_maxy = min(pts_valid_lats), max(pts_valid_lats)
-            # If the geometry spans extremely wide (> 60 deg) but points are concentrated (e.g. CONUS for USA)
-            if (max_lon - min_lon) > 60.0 and (g_maxx - g_minx) < (max_lon - min_lon) * 0.75:
-                # Find sub-polygons that intersect with or surround the climate grid
-                if hasattr(focus_geom, "geoms"):
-                    from shapely.geometry import box
-                    grid_bbox = box(g_minx - 2.0, g_miny - 2.0, g_maxx + 2.0, g_maxy + 2.0)
-                    intersecting = [g for g in focus_geom.geoms if g.intersects(grid_bbox)]
-                    if intersecting:
-                        focus_geom = unary_union(intersecting)
-                        min_lon, min_lat, max_lon, max_lat = focus_geom.bounds
-                min_lon = min(min_lon, g_minx)
-                max_lon = max(max_lon, g_maxx)
-                min_lat = min(min_lat, g_miny)
-                max_lat = max(max_lat, g_maxy)
-    
-    # Add buffer around region for cartographic breathing room
-    lon_span = max(0.1, max_lon - min_lon)
-    lat_span = max(0.1, max_lat - min_lat)
-    pad_lon = lon_span * 0.12
-    pad_lat = lat_span * 0.12
-    extent = [min_lon - pad_lon, max_lon + pad_lon, min_lat - pad_lat, max_lat + pad_lat]
-
-    theme = get_theme(theme_name)
-    # Inner Viewport Card container
-    draw_inner_card(fig, rect=(0.05, 0.080, 0.90, 0.725), theme=theme)
-
-    # Map Axes position inside inner card (elevated bottom margin for East longitude coordinate labels)
-    ax_map = fig.add_axes([0.075, 0.135, 0.745, 0.640], projection=proj, zorder=1)
-    apply_figure_theme(fig, ax_map, theme_name=theme_name, font_scale=font_scale)
-    ax_map.patch.set_alpha(0)
-    if hasattr(ax_map, "spines") and "geo" in ax_map.spines:
-        ax_map.spines["geo"].set_visible(False)
     var_info = get_variable_info(variable)
     cmap = plt.get_cmap(var_info["cmap"])
-    map_norm = None
-    if map_color_scale is not None:
+    if map_color_scale:
         stops = map_color_scale.stops
-        map_norm = mpl.colors.Normalize(vmin=stops[0].value, vmax=stops[-1].value)
+        norm = mpl.colors.Normalize(stops[0].value, stops[-1].value, clip=True)
         cmap = mpl.colors.LinearSegmentedColormap.from_list(
-            "interactive_map", [(float(map_norm(stop.value)), stop.color) for stop in stops], N=1024,
+            "interactive_map", [(float(norm(stop.value)), stop.color) for stop in stops], N=1024,
         )
-
-    ax_map.set_extent(extent, crs=proj)
-
-    # 1. Base Geographic Features
-    ocean_fill = theme.get("card_fill", "#f0f7ff") if theme_name != "dark_modern" else "#0f172a"
-    land_fill = "#f8fafc" if theme_name != "dark_modern" else "#1e293b"
-    ax_map.add_feature(cfeature.LAND, facecolor=land_fill, zorder=1)
-    ax_map.add_feature(cfeature.OCEAN, facecolor=ocean_fill, zorder=1)
-    ax_map.add_feature(cfeature.COASTLINE, linewidth=0.8, edgecolor="#64748b", zorder=4)
-    ax_map.add_feature(cfeature.BORDERS, linewidth=0.8, edgecolor="#475569", linestyle=":", zorder=4)
-
-    # 2. Climate Grid Interpolation & Rendering
-    mesh_contour = None
-    
-    if climate_grid and len(climate_grid) >= 3:
-        try:
-            pts_lats = []
-            pts_lons = []
-            pts_vals = []
-            for pt in climate_grid:
-                lat = pt.get("lat")
-                lon = pt.get("lon")
-                # Look for variable in point dict, values subdict, summary, daily, or flat value
-                val = None
-                if "values" in pt and isinstance(pt["values"], dict) and variable in pt["values"]:
-                    val = pt["values"][variable]
-                elif variable in pt and pt[variable] is not None:
-                    val = pt[variable]
-                elif "summary" in pt and isinstance(pt["summary"], dict) and variable in pt["summary"]:
-                    val = pt["summary"][variable].get("mean")
-                elif "daily" in pt and isinstance(pt["daily"], dict) and variable in pt["daily"]:
-                    nums = [v for v in pt["daily"][variable] if v is not None]
-                    if nums:
-                        val = np.mean(nums)
-                elif "value" in pt and pt["value"] is not None:
-                    val = pt["value"]
-                elif "val" in pt and pt["val"] is not None:
-                    val = pt["val"]
-                
-                if val is not None and not np.isnan(val) and lat is not None and lon is not None:
-                    pts_lats.append(lat)
-                    pts_lons.append(lon)
-                    pts_vals.append(float(val))
-
-            if len(pts_vals) >= 3:
-                pts_lats = np.array(pts_lats)
-                pts_lons = np.array(pts_lons)
-                pts_vals = np.array(pts_vals)
-                
-                # High-res regular grid over bounding box
-                grid_res = 120
-                grid_lon = np.linspace(min_lon, max_lon, grid_res)
-                grid_lat = np.linspace(min_lat, max_lat, grid_res)
-                glon_2d, glat_2d = np.meshgrid(grid_lon, grid_lat)
-
-                # RBF (Radial Basis Function) continuous interpolation for natural gradients
-                try:
-                    from scipy.interpolate import Rbf
-                    rbf = Rbf(pts_lons, pts_lats, pts_vals, function="multiquadric", smooth=0.1)
-                    grid_vals = rbf(glon_2d, glat_2d)
-                except Exception:
-                    grid_vals = griddata((pts_lons, pts_lats), pts_vals, (glon_2d, glat_2d), method="linear")
-                    nan_mask = np.isnan(grid_vals)
-                    if np.any(nan_mask):
-                        grid_vals_nn = griddata((pts_lons, pts_lats), pts_vals, (glon_2d, glat_2d), method="nearest")
-                        grid_vals[nan_mask] = grid_vals_nn[nan_mask]
-
-                # Apply subtle Gaussian smoothing for polished contour lines
-                from scipy.ndimage import gaussian_filter
-                grid_vals = gaussian_filter(grid_vals, sigma=1.0)
-
-                # Mask outside boundary polygon
-                from matplotlib.path import Path as MplPath
-                mask_2d = np.zeros(glon_2d.shape, dtype=bool)
-                
-                # Build compound path for polygon union
-                def geom_to_path(geom):
-                    if geom.geom_type == "Polygon":
-                        return MplPath(np.asarray(geom.exterior.coords))
-                    elif geom.geom_type == "MultiPolygon":
-                        paths = [MplPath(np.asarray(p.exterior.coords)) for p in geom.geoms]
-                        return paths
-                    return None
-
-                flat_points = np.column_stack((glon_2d.ravel(), glat_2d.ravel()))
-                poly_path = geom_to_path(focus_geom if focus_geom is not None else poly_union)
-                
-                if isinstance(poly_path, list):
-                    inside = np.zeros(len(flat_points), dtype=bool)
-                    for p in poly_path:
-                        inside |= p.contains_points(flat_points)
-                elif poly_path is not None:
-                    inside = poly_path.contains_points(flat_points)
-                else:
-                    inside = np.ones(len(flat_points), dtype=bool)
-
-                mask_2d = ~inside.reshape(glon_2d.shape)
-                masked_grid = np.ma.masked_array(grid_vals, mask=mask_2d)
-
-                # Color scale parameters
-                if map_norm is not None:
-                    # Keep narrow local observations smooth on the wider interactive scale.
-                    levels = np.linspace(map_norm.vmin, map_norm.vmax, 256)
-                else:
-                    c_min = vmin if vmin is not None else np.nanpercentile(pts_vals, 2)
-                    c_max = vmax if vmax is not None else np.nanpercentile(pts_vals, 98)
-                    if c_min == c_max:
-                        c_min -= 1.0
-                        c_max += 1.0
-                    levels = np.linspace(c_min, c_max, 25)
-
-                mesh_contour = ax_map.contourf(
-                    glon_2d, glat_2d, masked_grid,
-                    levels=levels,
-                    cmap=cmap,
-                    norm=map_norm,
-                    extend="both",
-                    transform=proj,
-                    zorder=2,
-                    alpha=0.92
-                )
-        except Exception as e:
-            print(f"[spatial_map] Interpolation warning: {e}")
-
-    # 3. ADM1 (State/Province) Division Lines for Country-Level (admin_level=0)
-    if show_adm1_lines and admin_level <= 1:
-        try:
-            states_provinces = cfeature.NaturalEarthFeature(
-                category="cultural",
-                name="admin_1_states_provinces_lines",
-                scale="10m",
-                facecolor="none"
-            )
-            ax_map.add_feature(
-                states_provinces,
-                edgecolor="#475569" if theme_name != "dark_modern" else "#94a3b8",
-                linewidth=0.65,
-                linestyle="--",
-                alpha=0.8,
-                zorder=4
-            )
-        except Exception:
-            pass
-
-    # 4. Luminous Glowing Boundary Polygon Outline
-    if poly_union.geom_type == "Polygon":
-        polys = [poly_union]
-    elif poly_union.geom_type == "MultiPolygon":
-        polys = list(poly_union.geoms)
     else:
-        polys = []
+        low, high = var_info["default_range"]
+        if samples:
+            low, high = np.percentile(np.asarray(samples)[:, 2], [2, 98])
+        vmin, vmax = vmin if vmin is not None else low, vmax if vmax is not None else high
+        if vmin >= vmax:
+            vmin, vmax = vmin - 1, vmin + 1
+        norm = mpl.colors.Normalize(vmin, vmax)
 
-    is_dark = (theme_name == "dark_modern")
-    glow_color_outer = "#38bdf8" if is_dark else "#0284c7"
-    glow_color_mid   = "#0ea5e9" if is_dark else "#0369a1"
-    core_color       = "#ffffff" if is_dark else "#0f172a"
+    clip_path = shapely_to_path(orient_polygons(geometry))
+    if map_surface is not None and map_surface.source == "gee_tiles":
+        west, south, east, north = map_surface.bounds
+        artist = ax.imshow(map_surface.values, origin="upper", extent=(west, east, south, north),
+                           transform=proj, interpolation="nearest", cmap=cmap, norm=norm, zorder=2)
+        artist.set_clip_path(clip_path, ax.transData)
+    elif map_surface is not None:
+        artist = ax.pcolormesh(map_surface.longitudes, map_surface.latitudes, map_surface.values,
+                               transform=proj, shading="gouraud", cmap=cmap, norm=norm, zorder=2, rasterized=True)
+        artist.set_clip_path(clip_path, ax.transData)
+    elif len(samples) >= 3:
+        artist = _draw_legacy_surface(ax, proj, focus, samples, cmap, norm, map_color_scale is not None)
+        artist.set_clip_path(clip_path, ax.transData)
+    else:
+        ax.text(0.5, 0.5, "Climate data unavailable", transform=ax.transAxes, color=theme["text_color"],
+                ha="center", va="center", fontsize=10 * scale, zorder=10)
 
-    for p in polys:
-        coords = np.asarray(p.exterior.coords)
-        xs, ys = coords[:, 0], coords[:, 1]
-        # Layer 1: Outer soft luminous halo
-        ax_map.plot(xs, ys, color=glow_color_outer, linewidth=5.5, alpha=0.18, transform=proj, zorder=5)
-        # Layer 2: Mid-level luminous glow
-        ax_map.plot(xs, ys, color=glow_color_mid, linewidth=3.2, alpha=0.38, transform=proj, zorder=6)
-        # Layer 3: Sharp crisp boundary core line
-        ax_map.plot(xs, ys, color=core_color, linewidth=1.5, alpha=0.95, transform=proj, zorder=7)
+    ax.add_geometries([geometry], crs=proj, facecolor="none", edgecolor="#f8fafc" if dark else "#172a38",
+                      linewidth=1.05 * max(0.6, scale), zorder=6)
+    gl = ax.gridlines(crs=proj, draw_labels=True, linewidth=0.42, color="#748392" if dark else "#aab6ba",
+                      alpha=0.37, linestyle=":", zorder=5, x_inline=False, y_inline=False)
+    gl.top_labels = gl.right_labels = False
+    gl.xpadding = gl.ypadding = -6 * scale
+    gl.xlabel_style = gl.ylabel_style = {"size": 9 * scale, "color": theme["text_color"]}
+    gl.xlocator = mpl.ticker.MaxNLocator(nbins=6, steps=[1, 2, 2.5, 5, 10])
+    gl.ylocator = mpl.ticker.MaxNLocator(nbins=5, steps=[1, 2, 2.5, 5, 10])
 
-    # 5. Gridlines with Coordinate Labels
-    gl = ax_map.gridlines(
-        crs=proj,
-        draw_labels=True,
-        linewidth=0.5,
-        color=theme["grid_color"],
-        alpha=0.6,
-        linestyle="--"
-    )
-    gl.top_labels = False
-    gl.right_labels = False
-    gl.xpadding = 7
-    gl.ypadding = 7
-    gl.xlabel_style = {"size": int(8 * font_scale), "color": theme["dim_color"]}
-    gl.ylabel_style = {"size": int(8 * font_scale), "color": theme["dim_color"]}
-
-    # 6. Right-Side Colorbar Legend Matching Schematic
-    mappable = mesh_contour
-    if mappable is None:
-        # Visual notification on map that data layer was not present
-        ax_map.text(
-            0.5, 0.5,
-            "Notice: Climate data layer unavailable for this query",
-            transform=ax_map.transAxes,
-            ha="center", va="center",
-            fontsize=int(10 * font_scale),
-            fontweight="bold",
-            color="#991b1b",
-            bbox=dict(boxstyle="round,pad=0.6", facecolor="#fef2f2", edgecolor="#f87171", alpha=0.95),
-            zorder=10
-        )
-        norm = map_norm or mpl.colors.Normalize(*var_info["default_range"])
-        mappable = mpl.cm.ScalarMappable(norm=norm, cmap=cmap)
-
-    unit = map_color_scale.unit if map_color_scale is not None else var_info["unit"]
-    cax = fig.add_axes([0.845, 0.155, 0.020, 0.600])
-    cbar = fig.colorbar(mappable, cax=cax, orientation="vertical", extend="both")
-    if map_color_scale is not None:
-        ticks = [stop for stop in map_color_scale.stops if stop.show_tick]
-        if ticks:
-            cbar.set_ticks([stop.value for stop in ticks], labels=[stop.label or f"{stop.value:g}" for stop in ticks])
-    cbar.set_label(
-        f"{var_info['title']} ({unit})",
-        fontsize=int(9.5 * font_scale), color=theme["text_color"], labelpad=10,
-    )
-    cbar.ax.tick_params(colors=theme["dim_color"], labelsize=int(8.5 * font_scale))
-    cax.set_title(unit, fontsize=int(9.5 * font_scale), color=theme["text_color"], pad=8, fontweight="bold")
-
-
-    # 7. Header and Footer Banners
-    title = f"{var_info['title']} – {region_name}"
-    subtitle = f"{time_label}"
-    format_header_banner(fig, title, subtitle, theme, font_scale=font_scale)
-    format_footer_banner(
-        fig,
-        data_source="ERA5 Reanalysis",
-        projection="WGS84 (EPSG:4326)",
-        theme=theme,
-        font_scale=font_scale,
-        show_projection=True
-    )
-
+    _add_place_labels(ax, proj, extent, focus, region_name, admin_level, scale, dark)
+    _draw_header(fig, var_info["title"], region_name, time_label, aggregation_mode, theme, scale, dark)
+    _draw_scale(fig, cmap, norm, map_color_scale.unit if map_color_scale else var_info["unit"],
+                map_color_scale, theme, dark, scale, legacy=map_surface is None)
+    format_footer_banner(fig, data_source="ERA5 Reanalysis", projection="WGS84 (EPSG:4326)",
+                         theme=theme, font_scale=font_scale, show_projection=True)
     return fig

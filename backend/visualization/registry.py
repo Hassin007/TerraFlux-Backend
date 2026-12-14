@@ -9,6 +9,7 @@ import pandas as pd
 import numpy as np
 
 from backend.models.map_scale import MapColorScale
+from backend.tools.map_surface import MapSurface
 
 from .common.presets import PRESETS
 from .common.labels import VARIABLE_METADATA, get_variable_info
@@ -150,6 +151,8 @@ def render_figure_by_type(
     vmin: Optional[float] = None,
     vmax: Optional[float] = None,
     map_color_scale: MapColorScale | None = None,
+    map_surface: MapSurface | None = None,
+    aggregation_mode: str = "mean",
 ) -> plt.Figure:
     """
     High-level orchestrator that fetches data, computes analytics, and renders the requested figure.
@@ -196,6 +199,8 @@ def render_figure_by_type(
             vmin=vmin,
             vmax=vmax,
             map_color_scale=map_color_scale,
+            map_surface=map_surface,
+            aggregation_mode=aggregation_mode,
         )
 
     # ── CLIMATE TIME-SERIES & STATISTICAL CHART TYPES ─────────────────────────

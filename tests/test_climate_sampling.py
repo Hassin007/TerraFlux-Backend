@@ -198,8 +198,8 @@ def test_earth_engine_tiles_use_new_composite_cache(monkeypatch):
     request = gee.GEETileRequest(region_name="Springfield", start_date="2023-01-01", end_date="2023-01-01")
     monkeypatch.setattr(gee, "get_gee_client", lambda: Mock(is_available=lambda: True))
     monkeypatch.setattr(gee, "get_boundary", lambda **kwargs: (polygon_at(0), None))
-    monkeypatch.setattr(gee, "geometry_from_geojson", Mock())
-    monkeypatch.setattr(gee, "build_climate_image", Mock())
+    image = Mock()
+    monkeypatch.setattr(gee, "build_boundary_climate_image", image)
     tile_url = Mock(return_value="new-tile")
     monkeypatch.setattr(gee, "get_tile_url", tile_url)
     cache = Mock()
@@ -208,8 +208,43 @@ def test_earth_engine_tiles_use_new_composite_cache(monkeypatch):
 
     result = gee._fetch_gee_tiles_sync(request)
     assert result["tile_url"] == "new-tile"
+    image.assert_called_once_with(polygon_at(0), request.variable, request.start_date, request.end_date, "mean")
     visualization = tile_url.call_args.args[1]
     assert result["color_stops"][0] == {"value": visualization["min"], "color": "#" + visualization["palette"][0]}
     assert result["color_stops"][-1] == {"value": visualization["max"], "color": "#" + visualization["palette"][-1]}
     assert [stop["color"] for stop in result["color_stops"]] == ["#" + color for color in visualization["palette"]]
     assert cache.set.call_args.args[0].startswith("gee_tiles_v8:")
+
+
+def test_saved_earth_engine_surface_reuses_composite_and_preserves_valid_zero(monkeypatch):
+    composite = Mock()
+    build = Mock(return_value=composite)
+    monkeypatch.setattr(gee_climate, "build_boundary_climate_image", build)
+    monkeypatch.setattr(gee_climate, "get_gee_client", lambda: Mock(is_available=lambda: True))
+    cache, memo = Mock(), {}
+    cache.get.side_effect = memo.get
+    cache.set.side_effect = lambda key, values, expire: memo.update({key: values})
+    monkeypatch.setattr(gee_climate, "_cache", cache)
+    pixels = np.zeros((320, 640), dtype=[("value", "f4"), ("valid", "u1")])
+    pixels["valid"][0, :2] = 1
+    pixels["value"][0, 1] = -8
+    compute = Mock(return_value=pixels)
+    monkeypatch.setattr(gee_climate.ee.data, "computePixels", compute)
+    bounds = (66, 24, 68, 25)
+    args = (polygon_at(66), bounds, "temperature_2m_min", "2025-12-14", "2026-12-12", "min")
+
+    surface = gee_climate.fetch_map_surface(*args)
+    cached_surface = gee_climate.fetch_map_surface(*args)
+
+    build.assert_called_once_with(args[0], *args[2:])
+    compute.assert_called_once()
+    pixel_request = compute.call_args.args[0]
+    assert pixel_request["bandIds"] == ["value", "valid"]
+    assert pixel_request["grid"] == {
+        "dimensions": {"width": 640, "height": 320}, "crsCode": "EPSG:4326",
+        "affineTransform": {"scaleX": 0.003125, "scaleY": -0.003125, "translateX": 66, "translateY": 25,
+                            "shearX": 0, "shearY": 0},
+    }
+    assert surface.bounds == bounds and cached_surface.values is surface.values
+    assert surface.values.compressed().tolist() == [0, -8]
+    assert surface.values.mask[0, 2]

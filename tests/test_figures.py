@@ -1,19 +1,25 @@
 from io import BytesIO
+from contextlib import nullcontext
+from base64 import b64decode
 from unittest.mock import Mock
 from urllib.parse import unquote
 
 import pandas as pd
+import numpy as np
 import pytest
 from cartopy.mpl.geoaxes import GeoAxes
 from fastapi.testclient import TestClient
 from matplotlib.colors import to_rgb
 from matplotlib.contour import QuadContourSet
 from matplotlib.figure import Figure
+from PIL import Image
+from shapely.geometry import Polygon
 
 from backend import main, visualization
 from backend.auth import Account, require_account
+from backend.tools.map_surface import MapSurface, interpolate_canvas_samples
 from backend.visualization import data, registry
-from tools import boundary_tool, climate_router, climate_tool
+from tools import boundary_tool, climate_router, climate_tool, gee_climate
 
 
 VARIABLE = "temperature_2m_mean"
@@ -98,7 +104,7 @@ def test_figure_reuses_chart_observations_covering_the_complete_baseline(monkeyp
     (None, 300), (150, 150), (300, 300), (600, 600), (0, None), (-1, None), (601, None),
 ])
 def test_figure_export_validates_dpi_before_render(figure_client, monkeypatch, dpi, expected):
-    render = Mock(return_value=(Figure(figsize=(1, 1)), {}))
+    render = Mock(return_value=nullcontext((Figure(figsize=(1, 1)), {})))
     export = Mock(return_value=BytesIO(b"figure"))
     monkeypatch.setattr(main, "_prepare_figure_and_render_sync", render)
     monkeypatch.setattr(visualization, "export_figure_to_buffer", export)
@@ -120,7 +126,7 @@ def test_figure_export_validates_dpi_before_render(figure_client, monkeypatch, d
 
 @pytest.mark.parametrize("name", ["Tokyo", "東京", "दिल्ली", "São Paulo"])
 def test_figure_export_preserves_place_name_in_download(figure_client, monkeypatch, name):
-    monkeypatch.setattr(main, "_prepare_figure_and_render_sync", lambda _: (Figure(), {}))
+    monkeypatch.setattr(main, "_prepare_figure_and_render_sync", lambda _: nullcontext((Figure(), {})))
     monkeypatch.setattr(visualization, "export_figure_to_buffer", lambda *args, **kwargs: BytesIO(b"figure"))
 
     response = figure_client.post("/api/figure/export", json={**FIGURE, "region_name": name, "format": "pdf"})
@@ -164,7 +170,7 @@ def test_saved_map_uses_interactive_color_scale(figure_client, monkeypatch, rout
         mappable = next(artist for artist in map_axes.collections if isinstance(artist, QuadContourSet))
         assert (mappable.norm.vmin, mappable.norm.vmax) == (-15.0, 35.0)
         assert mappable.to_rgba(10.0)[:3] == pytest.approx(to_rgb("#84cc16"), abs=0.005)
-        colorbar = next(axis for axis in figure.axes if axis.get_ylabel() == "2-m Minimum Air Temperature (°C)")
+        colorbar = next(axis for axis in figure.axes if axis.get_title() == "°C")
         assert [tick.get_text() for tick in colorbar.get_yticklabels()] == ["-15°", "10°", "35°+"]
         inspected.append(True)
         return figure
@@ -207,3 +213,114 @@ def test_saved_map_rejects_unordered_color_stops(figure_client, monkeypatch):
     })
     assert response.status_code == 422
     render.assert_not_called()
+
+
+COAST = {
+    "type": "FeatureCollection",
+    "features": [{"type": "Feature", "geometry": {"type": "Polygon", "coordinates": [
+        [[66, 24], [68, 24], [68, 26], [67, 26], [66, 24]],
+        [[67.30, 24.55], [67.70, 24.55], [67.70, 24.93], [67.30, 24.93], [67.30, 24.55]],
+    ]}}],
+}
+
+RAIN_MAP = {
+    **FIGURE, "region_name": "Karachi Division", "variable": "precipitation_sum",
+    "figure_type": "spatial_map", "admin_level": 2, "start_date": "2025-12-14", "end_date": "2026-12-12",
+    "dpi": 90, "map_color_scale": {"unit": "mm", "stops": [
+        {"value": 100, "color": "#a0f0ed", "label": "100", "show_tick": True},
+        {"value": 500, "color": "#005555", "label": "500+", "show_tick": True},
+    ]},
+}
+
+
+@pytest.mark.parametrize("source", ["gee_tiles", "canvas_sampling"])
+def test_publication_map_clips_surface_and_uses_selected_rainfall_scale(figure_client, monkeypatch, source):
+    monkeypatch.setattr(boundary_tool, "get_boundary", lambda **kwargs: (COAST, None))
+    monkeypatch.setattr(GeoAxes, "add_feature", lambda *args, **kwargs: None)
+    sample = Mock(side_effect=AssertionError("Do not resample an active map layer"))
+    monkeypatch.setattr(climate_tool, "sample_climate_grid", sample)
+    source_data = MapSurface(np.ma.array(np.full((32, 32), 300.0)), (66, 24, 68, 26), "gee_tiles")
+    fetch = Mock(return_value=source_data)
+    monkeypatch.setattr(gee_climate, "fetch_map_surface", fetch)
+    render = registry.plot_spatial_climate_map
+    seen = []
+
+    def check_map(**kwargs):
+        fig = render(**kwargs)
+        ax = next(axis for axis in fig.axes if isinstance(axis, GeoAxes))
+        scale = next(axis for axis in fig.axes if axis.get_title() == "mm")
+        assert ax.get_position().x1 < scale.get_position().x0
+        assert [tick.get_text() for tick in scale.get_yticklabels()] == ["100", "500+"]
+        assert any(text.get_text() == "Karachi Division   │   14 Dec 2025 — 12 Dec 2026" for text in fig.texts)
+        fig.canvas.draw()
+        pixels = np.asarray(fig.canvas.buffer_rgba())
+
+        def pixel(lon, lat):
+            x, y = ax.transData.transform((lon, lat)).astype(int)
+            return pixels[pixels.shape[0] - y - 1, x, :3] / 255
+
+        assert pixel(67.72, 25.35) == pytest.approx(to_rgb("#50a2a1"), abs=0.025)
+        assert pixel(67.48, 24.74) == pytest.approx(to_rgb("#e4edf0"), abs=0.015)  # polygon hole
+        assert pixel(66.20, 25.55) == pytest.approx(to_rgb("#e4edf0"), abs=0.015)  # outside coast
+        seen.append(True)
+        return fig
+
+    monkeypatch.setattr(registry, "plot_spatial_climate_map", check_map)
+    request = {**RAIN_MAP, "map_layer": source}
+    if source == "canvas_sampling":
+        request["climate_grid"] = [
+            {"lon": 67.32, "lat": 25.55, "value": 300}, {"lon": 67.77, "lat": 24.21, "value": 300},
+        ]
+    result = figure_client.post("/api/figure/preview", json=request)
+    assert result.status_code == 200, result.json() if result.status_code != 200 else ""
+    assert seen == [True]
+    assert result.json()["metadata"]["map_layer"] == source
+    assert Image.open(BytesIO(b64decode(result.json()["image_base64"].split(",")[1]))).format == "PNG"
+    sample.assert_not_called()
+    if source == "gee_tiles":
+        fetch.assert_called_once_with(COAST, (66.0, 24.0, 68.0, 26.0), "precipitation_sum", "2025-12-14", "2026-12-12", "mean")
+    else:
+        fetch.assert_not_called()
+
+
+@pytest.mark.parametrize(("format_type", "content_type", "signature"), [
+    ("png", "image/png", b"\x89PNG"), ("svg", "image/svg+xml", b"<?xml"), ("pdf", "application/pdf", b"%PDF"),
+])
+def test_saved_canvas_map_download_formats(figure_client, monkeypatch, format_type, content_type, signature):
+    monkeypatch.setattr(boundary_tool, "get_boundary", lambda **kwargs: (COAST, None))
+    monkeypatch.setattr(GeoAxes, "add_feature", lambda *args, **kwargs: None)
+    response = figure_client.post("/api/figure/export", json={
+        **RAIN_MAP, "map_layer": "canvas_sampling", "format": format_type,
+        "climate_grid": [{"lon": 67.32, "lat": 25.55, "value": 120}, {"lon": 67.77, "lat": 24.21, "value": 400}],
+        "preset": "report_a4_portrait" if format_type == "pdf" else "presentation_16_9",
+    })
+    assert response.status_code == 200
+    assert response.headers["content-type"] == content_type
+    assert response.content.startswith(signature)
+    if format_type == "svg":
+        assert b"Karachi Division" in response.content and b"<clipPath" in response.content
+
+
+def test_saved_earth_engine_layer_reports_provider_failure(figure_client, monkeypatch):
+    monkeypatch.setattr(boundary_tool, "get_boundary", lambda **kwargs: (COAST, None))
+    fetch = Mock(side_effect=RuntimeError("Earth Engine service offline"))
+    monkeypatch.setattr(gee_climate, "fetch_map_surface", fetch)
+    sample = Mock()
+    monkeypatch.setattr(climate_tool, "sample_climate_grid", sample)
+
+    response = figure_client.post("/api/figure/preview", json={**RAIN_MAP, "map_layer": "gee_tiles"})
+
+    assert response.status_code == 503
+    assert "Earth Engine map layer" in response.json()["detail"]
+    sample.assert_not_called()
+
+
+def test_canvas_sample_surface_matches_web_mercator_idw():
+    polygon = Polygon([(66, 24), (68, 24), (68, 26), (66, 26)])
+    surface = interpolate_canvas_samples(polygon, [
+        {"lon": 66.8, "lat": 24.3, "value": 0}, {"lon": 67.9, "lat": 25.7, "value": 100},
+    ])
+    # Golden values from the live canvas algorithm at three cells, north row first.
+    assert surface.values[[25, 99, 160], [170, 100, 74]].tolist() == pytest.approx([
+        98.78634806273679, 31.766471270574527, 0.6586272994460395,
+    ], abs=1e-6)
