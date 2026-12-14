@@ -119,7 +119,37 @@ def _country_records():
         reader.close()
 
 
-def _add_place_labels(ax, projection, extent, geometry, region_name, admin_level, scale, dark):
+def _relative_luminance(rgb):
+    linear = np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4)
+    return linear @ [0.2126, 0.7152, 0.0722]
+
+
+def _region_label_colors(layer, glyph_bounds, geometry, land_color):
+    background = np.asarray(mpl.colors.to_rgb(land_color))
+    if layer is not None:
+        artist, (longitudes, latitudes, values, bounds) = layer
+        west, south, east, north = bounds
+        left, right, bottom, top = glyph_bounds
+        x = np.linspace(left, right, 9)
+        y = np.linspace(bottom, top, 3)
+        columns = np.abs(longitudes[:, None] - x).argmin(axis=0)
+        rows = np.abs(latitudes[:, None] - y).argmin(axis=0)
+        colors = artist.to_rgba(values[np.ix_(rows, columns)])
+        inside = contains_xy(geometry, x[None, :], y[:, None])
+        covered = ((x >= west) & (x <= east))[None, :] & ((y >= south) & (y <= north))[:, None]
+        alpha = (colors[..., 3] * inside * covered)[..., None]
+        background = colors[..., :3] * alpha + background * (1 - alpha)
+
+    luminance = np.ravel(_relative_luminance(background))
+    candidates = ("#142536", "#ffffff")
+    foregrounds = _relative_luminance(np.asarray([mpl.colors.to_rgb(color) for color in candidates]))[:, None]
+    contrast = (np.maximum(luminance, foregrounds) + 0.05) / (np.minimum(luminance, foregrounds) + 0.05)
+    # Prefer a color that holds up across the label on a varied surface.
+    chosen = int(np.argmax(np.percentile(contrast, 25, axis=1)))
+    return candidates[chosen], ("#fffaf2e6", "#142536e6")[chosen]
+
+
+def _add_place_labels(ax, projection, extent, geometry, region_name, admin_level, scale, dark, layer, land_color):
     west, east, south, north = extent
     viewport = box(west, south, east, north)
     region = max(geometry.geoms, key=lambda part: part.area) if geometry.geom_type == "MultiPolygon" else geometry
@@ -134,9 +164,15 @@ def _add_place_labels(ax, projection, extent, geometry, region_name, admin_level
             width = 0.88 * MAP_PANEL[2] * segment.length / (east - west)
             size = _fit_text(ax.figure, label, 10 * scale, width, "bold")
             if size >= 5.5 * scale:
-                ax.text(point.x, point.y, label, transform=projection, color="#f8fafc" if dark else "#142536",
+                text_path = TextPath((0, 0), label, size=size, prop={"weight": "bold"})
+                panel = ax.get_position()
+                half_width = text_path.get_extents().width * (east - west) / (144 * ax.figure.get_figwidth() * panel.width)
+                half_height = size * (north - south) / (144 * ax.figure.get_figheight() * panel.height)
+                glyph_bounds = (point.x - half_width, point.x + half_width, point.y - half_height, point.y + half_height)
+                foreground, outline = _region_label_colors(layer, glyph_bounds, region, land_color)
+                ax.text(point.x, point.y, label, transform=projection, color=foreground,
                         size=size, weight="bold", ha="center", va="center", clip_on=True, zorder=9,
-                        path_effects=[path_effects.withStroke(linewidth=1.3, foreground="#17273790" if dark else "#fffaf28c")])
+                        path_effects=[path_effects.withStroke(linewidth=1.3, foreground=outline)])
 
     if admin_level != 0:
         return
@@ -198,11 +234,12 @@ def _draw_legacy_surface(ax, projection, geometry, samples, cmap, norm, fixed_sc
         if missing.any():
             surface[missing] = griddata((lon, lat), values, (grid_lon[missing], grid_lat[missing]), method="nearest")
     masked = np.ma.masked_where(~contains_xy(geometry, grid_lon, grid_lat), gaussian_filter(surface, sigma=1.0))
-    return ax.contourf(
+    artist = ax.contourf(
         grid_lon, grid_lat, masked, cmap=cmap, norm=norm,
         levels=np.linspace(norm.vmin, norm.vmax, 256 if fixed_scale else 25),
         extend="both", transform=projection, zorder=2,
     )
+    return artist, (grid_lon[0], grid_lat[:, 0], masked, geometry.bounds)
 
 
 def _draw_scale(fig, cmap, norm, unit, map_color_scale, theme, dark, scale, legacy):
@@ -270,7 +307,8 @@ def plot_spatial_climate_map(
     ax.spines["geo"].set_edgecolor(theme["border_color"] if dark else "#d8dad4")
     ax.spines["geo"].set_linewidth(0.85)
 
-    ax.add_feature(cfeature.LAND, facecolor="#23313b" if dark else "#f3f0e8", zorder=1)
+    land_color = "#23313b" if dark else "#f3f0e8"
+    ax.add_feature(cfeature.LAND, facecolor=land_color, zorder=1)
     context_edge = "#627282" if dark else "#a8aeae"
     ax.add_feature(cfeature.COASTLINE, linewidth=0.43, edgecolor=context_edge, zorder=3)
     ax.add_feature(cfeature.BORDERS, linewidth=0.47, edgecolor=context_edge, zorder=3)
@@ -300,6 +338,10 @@ def plot_spatial_climate_map(
         west, south, east, north = map_surface.bounds
         artist = ax.imshow(map_surface.values, origin="upper", extent=(west, east, south, north),
                            transform=proj, interpolation="nearest", cmap=cmap, norm=norm, zorder=2)
+        height, width = map_surface.values.shape
+        longitudes = west + (np.arange(width) + 0.5) * (east - west) / width
+        latitudes = north - (np.arange(height) + 0.5) * (north - south) / height
+        grid = (longitudes, latitudes, map_surface.values, map_surface.bounds)
     elif map_surface is not None:
         # The canvas already provides geographic axes. Draw them directly in
         # Plate Carree data coordinates so Cartopy cannot wrap the mesh at 180°.
@@ -308,8 +350,9 @@ def plot_spatial_climate_map(
                                  interpolation="bilinear", zorder=2)
         artist.set_data(map_surface.longitudes, map_surface.latitudes[::-1], map_surface.values[::-1])
         ax.add_image(artist)
+        grid = (map_surface.longitudes, map_surface.latitudes, map_surface.values, map_surface.bounds)
     elif len(samples) >= 3:
-        artist = _draw_legacy_surface(ax, proj, focus, samples, cmap, norm, map_color_scale is not None)
+        artist, grid = _draw_legacy_surface(ax, proj, focus, samples, cmap, norm, map_color_scale is not None)
     else:
         artist = None
         ax.text(0.5, 0.5, "Climate data unavailable", transform=ax.transAxes, color=theme["text_color"],
@@ -328,7 +371,8 @@ def plot_spatial_climate_map(
     gl.xlocator = mpl.ticker.MaxNLocator(nbins=6, steps=[1, 2, 2.5, 5, 10])
     gl.ylocator = mpl.ticker.MaxNLocator(nbins=5, steps=[1, 2, 2.5, 5, 10])
 
-    _add_place_labels(ax, proj, extent, focus, region_name, admin_level, scale, dark)
+    layer = (artist, grid) if artist is not None else None
+    _add_place_labels(ax, proj, extent, focus, region_name, admin_level, scale, dark, layer, land_color)
     location = f"{region_name} (mainland view)" if is_mainland else region_name
     _draw_header(fig, var_info["title"], location, time_label, aggregation_mode, theme, scale, dark)
     _draw_scale(fig, cmap, norm, map_color_scale.unit if map_color_scale else var_info["unit"],

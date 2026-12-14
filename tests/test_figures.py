@@ -368,3 +368,49 @@ def test_unreachable_country_labels_are_only_requested_once(monkeypatch):
         download.assert_called_once()
     finally:
         spatial_map._country_records.cache_clear()
+
+
+@pytest.mark.parametrize(("source", "theme", "background", "expected"), [
+    ("gee_tiles", "publication_light", "dark_center", "#ffffff"),
+    ("gee_tiles", "dark_modern", "light", "#142536"),
+    ("gee_tiles", "publication_light", "masked_center", "#142536"),
+    ("gee_tiles", "publication_light", "partial_coverage", "#142536"),
+    ("canvas_sampling", "publication_light", "dark_center", "#ffffff"),
+    ("legacy", "publication_light", "dark_center", "#ffffff"),
+])
+def test_region_label_uses_the_shading_under_the_text(monkeypatch, source, theme, background, expected):
+    west, south, east, north = (-125, 25, -67, 49)
+    bounds = (west, south, east, north)
+    boundary = {"type": "Feature", "geometry": mapping(box(*bounds))}
+    monkeypatch.setattr(GeoAxes, "add_feature", lambda *args, **kwargs: None)
+    scale = spatial_map.MapColorScale(unit="°C", stops=[
+        {"value": -15, "color": "#312e81"}, {"value": 35, "color": "#f9edaf"},
+    ])
+    values = np.ma.array(np.full((200, 200), 35.0))
+    if background == "dark_center":
+        values[85:115, 72:128] = -15.0
+    elif background == "masked_center":
+        values[:] = -15.0
+        values[85:115, 72:128] = np.ma.masked
+    elif background == "partial_coverage":
+        values[:] = -15.0
+        bounds = (west, south, west + 10, north)
+    surface = None
+    samples = None
+    if source == "gee_tiles":
+        surface = MapSurface(values, bounds, source)
+    elif source == "canvas_sampling":
+        surface = MapSurface(values, bounds, source, np.linspace(west, east, 200), np.linspace(north, south, 200))
+    else:
+        samples = [{"lon": lon, "lat": lat, "value": -15} for lon, lat in [(-118, 30), (-82, 37), (-98, 44)]]
+
+    fig = spatial_map.plot_spatial_climate_map(
+        boundary, region_name="United States", admin_level=2, theme_name=theme,
+        climate_grid=samples, map_surface=surface, map_color_scale=scale,
+    )
+    try:
+        axes = next(ax for ax in fig.axes if isinstance(ax, GeoAxes))
+        label = next(text for text in axes.texts if text.get_text() == " ".join("UNITED STATES"))
+        assert label.get_color() == expected
+    finally:
+        spatial_map.plt.close(fig)
