@@ -1,7 +1,9 @@
+import asyncio
 import json
 import logging
 import os
-from typing import List, TypedDict, Optional, Any
+from collections.abc import Awaitable, Callable
+from typing import List, NotRequired, TypedDict, Optional, Any
 from langchain_core.messages import BaseMessage, SystemMessage, HumanMessage, AIMessage, ToolMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.graph import StateGraph, START, END
@@ -17,6 +19,7 @@ from backend.agent.guardrails import (
 from backend.agent.rate_limiter import gemini_rate_limiter
 from backend.agent.tool_logging import tool_call_guard
 from backend.agent.topic_guard import check_topic
+from backend.agent.token_estimator import estimate_messages_tokens, get_total_tokens_or_fallback
 from backend.tools.agent_tools.resolve_region import resolve_region
 from backend.tools.agent_tools.get_climate_stats import get_climate_stats
 from backend.tools.agent_tools.render_figure import render_figure
@@ -42,6 +45,8 @@ class AgentState(TypedDict):
     messages: List[BaseMessage]
     iterations: int
     stopped_max_iterations: bool
+    remaining_tokens: NotRequired[Callable[[], int]]
+    record_usage: NotRequired[Callable[[int], Awaitable[None]]]
 
 
 # Explicit Gemini content safety settings (FR-9)
@@ -106,11 +111,26 @@ async def agent_node(state: AgentState) -> dict:
     else:
         messages[0] = SystemMessage(content=prompt_text)
 
-    # Rate limiting on LLM calls (FR-1)
-    gemini_rate_limiter.acquire()
+    await asyncio.to_thread(gemini_rate_limiter.acquire)
 
-    llm_with_tools = get_llm()
-    response = await llm_with_tools.ainvoke(messages)
+    invocation_options = {}
+    remaining = state.get("remaining_tokens")
+    if remaining is not None:
+        output_allowance = remaining() - estimate_messages_tokens(messages) - 2_000
+        if output_allowance <= 0:
+            return {
+                "messages": state["messages"] + [AIMessage(
+                    content="The remaining daily allowance is too small for this reply. Try again after midnight UTC."
+                )],
+                "iterations": MAX_ITERATIONS,
+                "stopped_max_iterations": False,
+            }
+        invocation_options["max_output_tokens"] = min(output_allowance, 8_192)
+
+    response = await get_llm().ainvoke(messages, **invocation_options)
+    record_usage = state.get("record_usage")
+    if record_usage is not None:
+        await record_usage(get_total_tokens_or_fallback(response, [*messages, response]))
 
     return {
         "messages": list(state.get("messages", [])) + [response],

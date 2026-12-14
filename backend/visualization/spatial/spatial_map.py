@@ -15,6 +15,8 @@ from scipy.interpolate import griddata
 from typing import Dict, Any, Optional, List, Tuple
 import os
 
+from backend.models.map_scale import MapColorScale
+
 from ..common.theme import apply_figure_theme, get_theme
 from ..common.labels import get_variable_info, format_header_banner, format_footer_banner
 from ..common.presets import get_preset_figsize
@@ -33,6 +35,7 @@ def plot_spatial_climate_map(
     show_adm1_lines: bool = True,
     vmin: Optional[float] = None,
     vmax: Optional[float] = None,
+    map_color_scale: MapColorScale | None = None,
 ) -> plt.Figure:
     """
     Renders a publication-grade spatial map matching the exact layout requirements.
@@ -71,7 +74,62 @@ def plot_spatial_climate_map(
         return fig
 
     poly_union = unary_union(geoms)
-    min_lon, min_lat, max_lon, max_lat = poly_union.bounds
+
+    # Resolve focused bounds for trans-hemispheric / antimeridian geometries (e.g., USA, Russia, Fiji, NZ)
+    focus_geom = poly_union
+    if hasattr(poly_union, "geoms"):
+        total_area = poly_union.area
+        significant = [g for g in poly_union.geoms if (total_area == 0 or (g.area / total_area) >= 0.0005)]
+        if not significant:
+            significant = list(poly_union.geoms)
+
+        raw_minx, raw_miny, raw_maxx, raw_maxy = poly_union.bounds
+        if (raw_maxx - raw_minx) > 180.0:
+            # Crosses anti-meridian — split into positive vs negative longitude groups
+            pos_geoms = [g for g in significant if g.bounds[0] >= 0]
+            neg_geoms = [g for g in significant if g.bounds[2] <= 0]
+
+            # If climate grid points exist, prioritize the hemisphere containing the data
+            if climate_grid and len(climate_grid) >= 3:
+                grid_lons = [float(pt["lon"]) for pt in climate_grid if pt.get("lon") is not None]
+                if grid_lons:
+                    avg_lon = float(np.mean(grid_lons))
+                    chosen_geoms = pos_geoms if avg_lon >= 0 else neg_geoms
+                else:
+                    pos_area = sum(g.area for g in pos_geoms)
+                    neg_area = sum(g.area for g in neg_geoms)
+                    chosen_geoms = pos_geoms if pos_area >= neg_area else neg_geoms
+            else:
+                pos_area = sum(g.area for g in pos_geoms)
+                neg_area = sum(g.area for g in neg_geoms)
+                chosen_geoms = pos_geoms if pos_area >= neg_area else neg_geoms
+
+            if chosen_geoms:
+                focus_geom = unary_union(chosen_geoms)
+
+    min_lon, min_lat, max_lon, max_lat = focus_geom.bounds
+
+    # If climate grid points are provided, clamp/focus to data extent + landmass
+    if climate_grid and len(climate_grid) >= 3:
+        pts_valid_lons = [float(pt["lon"]) for pt in climate_grid if pt.get("lon") is not None]
+        pts_valid_lats = [float(pt["lat"]) for pt in climate_grid if pt.get("lat") is not None]
+        if pts_valid_lons and pts_valid_lats:
+            g_minx, g_maxx = min(pts_valid_lons), max(pts_valid_lons)
+            g_miny, g_maxy = min(pts_valid_lats), max(pts_valid_lats)
+            # If the geometry spans extremely wide (> 60 deg) but points are concentrated (e.g. CONUS for USA)
+            if (max_lon - min_lon) > 60.0 and (g_maxx - g_minx) < (max_lon - min_lon) * 0.75:
+                # Find sub-polygons that intersect with or surround the climate grid
+                if hasattr(focus_geom, "geoms"):
+                    from shapely.geometry import box
+                    grid_bbox = box(g_minx - 2.0, g_miny - 2.0, g_maxx + 2.0, g_maxy + 2.0)
+                    intersecting = [g for g in focus_geom.geoms if g.intersects(grid_bbox)]
+                    if intersecting:
+                        focus_geom = unary_union(intersecting)
+                        min_lon, min_lat, max_lon, max_lat = focus_geom.bounds
+                min_lon = min(min_lon, g_minx)
+                max_lon = max(max_lon, g_maxx)
+                min_lat = min(min_lat, g_miny)
+                max_lat = max(max_lat, g_maxy)
     
     # Add buffer around region for cartographic breathing room
     lon_span = max(0.1, max_lon - min_lon)
@@ -91,6 +149,14 @@ def plot_spatial_climate_map(
     if hasattr(ax_map, "spines") and "geo" in ax_map.spines:
         ax_map.spines["geo"].set_visible(False)
     var_info = get_variable_info(variable)
+    cmap = plt.get_cmap(var_info["cmap"])
+    map_norm = None
+    if map_color_scale is not None:
+        stops = map_color_scale.stops
+        map_norm = mpl.colors.Normalize(vmin=stops[0].value, vmax=stops[-1].value)
+        cmap = mpl.colors.LinearSegmentedColormap.from_list(
+            "interactive_map", [(float(map_norm(stop.value)), stop.color) for stop in stops], N=1024,
+        )
 
     ax_map.set_extent(extent, crs=proj)
 
@@ -104,7 +170,6 @@ def plot_spatial_climate_map(
 
     # 2. Climate Grid Interpolation & Rendering
     mesh_contour = None
-    data_min, data_max = None, None
     
     if climate_grid and len(climate_grid) >= 3:
         try:
@@ -141,9 +206,6 @@ def plot_spatial_climate_map(
                 pts_lons = np.array(pts_lons)
                 pts_vals = np.array(pts_vals)
                 
-                data_min = np.min(pts_vals)
-                data_max = np.max(pts_vals)
-
                 # High-res regular grid over bounding box
                 grid_res = 120
                 grid_lon = np.linspace(min_lon, max_lon, grid_res)
@@ -180,7 +242,7 @@ def plot_spatial_climate_map(
                     return None
 
                 flat_points = np.column_stack((glon_2d.ravel(), glat_2d.ravel()))
-                poly_path = geom_to_path(poly_union)
+                poly_path = geom_to_path(focus_geom if focus_geom is not None else poly_union)
                 
                 if isinstance(poly_path, list):
                     inside = np.zeros(len(flat_points), dtype=bool)
@@ -195,19 +257,22 @@ def plot_spatial_climate_map(
                 masked_grid = np.ma.masked_array(grid_vals, mask=mask_2d)
 
                 # Color scale parameters
-                c_min = vmin if vmin is not None else np.nanpercentile(pts_vals, 2)
-                c_max = vmax if vmax is not None else np.nanpercentile(pts_vals, 98)
-                if c_min == c_max:
-                    c_min -= 1.0
-                    c_max += 1.0
-                    
-                cmap = var_info["cmap"]
-                levels = np.linspace(c_min, c_max, 25)
+                if map_norm is not None:
+                    # Keep narrow local observations smooth on the wider interactive scale.
+                    levels = np.linspace(map_norm.vmin, map_norm.vmax, 256)
+                else:
+                    c_min = vmin if vmin is not None else np.nanpercentile(pts_vals, 2)
+                    c_max = vmax if vmax is not None else np.nanpercentile(pts_vals, 98)
+                    if c_min == c_max:
+                        c_min -= 1.0
+                        c_max += 1.0
+                    levels = np.linspace(c_min, c_max, 25)
 
                 mesh_contour = ax_map.contourf(
                     glon_2d, glat_2d, masked_grid,
                     levels=levels,
                     cmap=cmap,
+                    norm=map_norm,
                     extend="both",
                     transform=proj,
                     zorder=2,
@@ -276,19 +341,8 @@ def plot_spatial_climate_map(
     gl.ylabel_style = {"size": int(8 * font_scale), "color": theme["dim_color"]}
 
     # 6. Right-Side Colorbar Legend Matching Schematic
-    if mesh_contour is not None:
-        cax = fig.add_axes([0.845, 0.155, 0.020, 0.600])
-        cbar = fig.colorbar(mesh_contour, cax=cax, orientation="vertical", extend="both")
-        cbar.set_label(
-            f"{var_info['title']} ({var_info['unit']})",
-            fontsize=int(9.5 * font_scale),
-            color=theme["text_color"],
-            labelpad=10
-        )
-        cbar.ax.tick_params(colors=theme["dim_color"], labelsize=int(8.5 * font_scale))
-        # Unit title above colorbar
-        cax.set_title(var_info["unit"], fontsize=int(9.5 * font_scale), color=theme["text_color"], pad=8, fontweight="bold")
-    else:
+    mappable = mesh_contour
+    if mappable is None:
         # Visual notification on map that data layer was not present
         ax_map.text(
             0.5, 0.5,
@@ -301,19 +355,22 @@ def plot_spatial_climate_map(
             bbox=dict(boxstyle="round,pad=0.6", facecolor="#fef2f2", edgecolor="#f87171", alpha=0.95),
             zorder=10
         )
-        # Generic colorbar if no grid points
-        cmap = plt.get_cmap(var_info["cmap"])
-        norm = mpl.colors.Normalize(vmin=var_info["default_range"][0], vmax=var_info["default_range"][1])
-        cax = fig.add_axes([0.845, 0.155, 0.020, 0.600])
-        cbar = fig.colorbar(mpl.cm.ScalarMappable(norm=norm, cmap=cmap), cax=cax, orientation="vertical", extend="both")
-        cbar.set_label(
-            f"{var_info['title']} ({var_info['unit']})",
-            fontsize=int(9.5 * font_scale),
-            color=theme["text_color"],
-            labelpad=10
-        )
-        cbar.ax.tick_params(colors=theme["dim_color"], labelsize=int(8.5 * font_scale))
-        cax.set_title(var_info["unit"], fontsize=int(9.5 * font_scale), color=theme["text_color"], pad=8, fontweight="bold")
+        norm = map_norm or mpl.colors.Normalize(*var_info["default_range"])
+        mappable = mpl.cm.ScalarMappable(norm=norm, cmap=cmap)
+
+    unit = map_color_scale.unit if map_color_scale is not None else var_info["unit"]
+    cax = fig.add_axes([0.845, 0.155, 0.020, 0.600])
+    cbar = fig.colorbar(mappable, cax=cax, orientation="vertical", extend="both")
+    if map_color_scale is not None:
+        ticks = [stop for stop in map_color_scale.stops if stop.show_tick]
+        if ticks:
+            cbar.set_ticks([stop.value for stop in ticks], labels=[stop.label or f"{stop.value:g}" for stop in ticks])
+    cbar.set_label(
+        f"{var_info['title']} ({unit})",
+        fontsize=int(9.5 * font_scale), color=theme["text_color"], labelpad=10,
+    )
+    cbar.ax.tick_params(colors=theme["dim_color"], labelsize=int(8.5 * font_scale))
+    cax.set_title(unit, fontsize=int(9.5 * font_scale), color=theme["text_color"], pad=8, fontweight="bold")
 
 
     # 7. Header and Footer Banners

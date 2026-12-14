@@ -7,6 +7,7 @@ import requests
 import json
 import os
 import time
+from datetime import date
 import numpy as np
 import pandas as pd
 from typing import Dict, Any, List, Optional, Tuple
@@ -122,19 +123,76 @@ def build_climate_dataframe(daily_dict: Dict[str, Any]) -> pd.DataFrame:
     return df
 
 
+class ClimateBaselineError(ValueError):
+    """The requested reference period cannot be used for a climate anomaly."""
+
+
 def parse_baseline_years(baseline_str: str) -> Tuple[int, int]:
-    """Parses '1991-2020' or '1981-2010' into (1991, 2020)."""
+    """Validate the requested reference period before fetching observations."""
     try:
-        parts = baseline_str.split("-")
-        return int(parts[0]), int(parts[1])
-    except Exception:
-        return 1991, 2020
+        start_year, end_year = map(int, baseline_str.replace("–", "-").split("-"))
+    except (AttributeError, ValueError) as exc:
+        raise ClimateBaselineError("Enter a climate baseline as a range of years, such as 1991-2020.") from exc
+    if not 1940 <= start_year <= end_year <= date.today().year:
+        raise ClimateBaselineError("Choose a climate baseline between 1940 and the current year.")
+    return start_year, end_year
+
+
+def _require_complete_baseline(
+    df: pd.DataFrame, variable: str, start_year: int, end_year: int,
+) -> pd.DataFrame:
+    first_day = date(start_year, 1, 1)
+    last_day = date(end_year, 12, 31)
+    if variable in df and "time" in df:
+        dates = df["time"].dt.normalize()
+        valid = np.isfinite(pd.to_numeric(df[variable], errors="coerce"))
+        in_period = dates.between(pd.Timestamp(first_day), pd.Timestamp(last_day))
+        reference = df.loc[valid & in_period]
+        reference = reference.loc[~reference["time"].dt.normalize().duplicated()]
+        if len(reference) == (last_day - first_day).days + 1:
+            return reference
+    raise ClimateBaselineError(
+        f"Complete climate observations for the {start_year}-{end_year} baseline are unavailable "
+        "for this location and variable. Choose a different baseline."
+    )
+
+
+def load_climate_baseline(
+    observations: pd.DataFrame,
+    variable: str,
+    baseline_period: str,
+    latitude: float,
+    longitude: float,
+) -> pd.DataFrame:
+    """Load the named reference period, reusing the chart series if it covers every day."""
+    start_year, end_year = parse_baseline_years(baseline_period)
+    try:
+        return _require_complete_baseline(observations, variable, start_year, end_year)
+    except ClimateBaselineError:
+        pass
+
+    # Keep each interval within the Open-Meteo fallback's 15-year window.
+    reference_intervals = []
+    for first_year in range(start_year, end_year + 1, 10):
+        last_year = min(first_year + 9, end_year)
+        series = fetch_historical_climate_series(
+            latitude=latitude,
+            longitude=longitude,
+            start_date=f"{first_year}-01-01",
+            end_date=f"{last_year}-12-31",
+            variables=[variable],
+        )
+        reference_intervals.append(build_climate_dataframe(series.get("daily", {})))
+    reference = pd.concat(reference_intervals, ignore_index=True)
+    return _require_complete_baseline(reference, variable, start_year, end_year)
 
 
 def compute_annual_anomalies(
     df: pd.DataFrame,
     variable: str = "temperature_2m_mean",
     baseline_str: str = "1991-2020",
+    *,
+    baseline_df: pd.DataFrame | None = None,
 ) -> Tuple[pd.DataFrame, float]:
     """
     Computes annual anomalies relative to a baseline period.
@@ -145,14 +203,8 @@ def compute_annual_anomalies(
 
     b_start, b_end = parse_baseline_years(baseline_str)
     
-    # Baseline mask
-    base_mask = (df["year"] >= b_start) & (df["year"] <= b_end)
-    base_data = df.loc[base_mask, variable].dropna()
-    
-    if len(base_data) > 0:
-        baseline_mean = float(base_data.mean())
-    else:
-        baseline_mean = float(df[variable].dropna().mean()) if not df[variable].dropna().empty else 0.0
+    reference = _require_complete_baseline(df if baseline_df is None else baseline_df, variable, b_start, b_end)
+    baseline_mean = float(reference[variable].mean())
 
     # Group by year
     annual_df = df.groupby("year")[variable].agg(["mean", "std", "min", "max", "count"]).reset_index()
@@ -202,6 +254,8 @@ def compute_year_month_matrix(
     variable: str = "temperature_2m_mean",
     is_anomaly: bool = False,
     baseline_str: str = "1991-2020",
+    *,
+    baseline_df: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """
     Calculates monthly values or anomalies for each (Year, Month) pair.
@@ -209,22 +263,17 @@ def compute_year_month_matrix(
     if df.empty or variable not in df.columns:
         return pd.DataFrame()
 
-    agg_func = "sum" if "precipitation" in variable or "radiation" in variable else "mean"
-    monthly_df = df.groupby(["year", "month"])[variable].agg(agg_func).reset_index()
-    monthly_df.rename(columns={variable: "value"}, inplace=True)
+    def monthly_values(observations: pd.DataFrame) -> pd.Series:
+        groups = observations.groupby(["year", "month"])[variable]
+        if "precipitation" in variable or "radiation" in variable:
+            return groups.sum(min_count=1)
+        return groups.mean()
 
+    monthly_df = monthly_values(df).reset_index(name="value")
     if is_anomaly:
         b_start, b_end = parse_baseline_years(baseline_str)
-        # Compute baseline mean for each month (1..12)
-        base_mask = (monthly_df["year"] >= b_start) & (monthly_df["year"] <= b_end)
-        month_normals = monthly_df.loc[base_mask].groupby("month")["value"].mean().to_dict()
-        
-        # Fallback if baseline range is out of bounds
-        if not month_normals:
-            month_normals = monthly_df.groupby("month")["value"].mean().to_dict()
-
-        monthly_df["value"] = monthly_df.apply(
-            lambda row: row["value"] - month_normals.get(row["month"], 0.0), axis=1
-        )
+        reference = _require_complete_baseline(df if baseline_df is None else baseline_df, variable, b_start, b_end)
+        month_normals = monthly_values(reference).groupby("month").mean()
+        monthly_df["value"] -= monthly_df["month"].map(month_normals)
 
     return monthly_df

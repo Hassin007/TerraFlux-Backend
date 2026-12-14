@@ -11,6 +11,8 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from fastapi.concurrency import run_in_threadpool
+from fastapi import Depends
+from backend.auth import require_account
 
 try:
     from config import settings
@@ -24,6 +26,7 @@ try:
         DATASET,
         build_climate_image,
         get_tile_url,
+        vis_params,
         geometry_from_geojson,
         _cache,
     )
@@ -34,6 +37,7 @@ except ImportError:
         DATASET,
         build_climate_image,
         get_tile_url,
+        vis_params,
         geometry_from_geojson,
         _cache,
     )
@@ -45,7 +49,7 @@ except ImportError:
 
 logger = logging.getLogger("routes.gee")
 
-router = APIRouter(prefix="/api/gee", tags=["Google Earth Engine"])
+router = APIRouter(prefix="/api/gee", tags=["Google Earth Engine"], dependencies=[Depends(require_account)])
 
 
 class GEEClimateRequest(BaseModel):
@@ -195,11 +199,9 @@ def _fetch_gee_tiles_sync(req: GEETileRequest) -> dict:
 
     # 1. Fast cache lookup for tile session Map IDs (90 min TTL)
     agg_mode = req.aggregation_mode or "mean"
-    vmin_str = f"{req.vis_min:.2f}" if req.vis_min is not None else "auto"
-    vmax_str = f"{req.vis_max:.2f}" if req.vis_max is not None else "auto"
     cache_key = (
-        f"gee_tiles_v6:{req.region_name.strip().lower()}:{req.country_code}:"
-        f"{req.admin_level}:{req.osm_id or ''}:{req.variable}:{req.start_date}:{req.end_date}:{agg_mode}:{vmin_str}:{vmax_str}"
+        f"gee_tiles_v8:{req.region_name.strip().lower()}:{req.country_code}:"
+        f"{req.admin_level}:{req.osm_id or ''}:{req.variable}:{req.start_date}:{req.end_date}:{agg_mode}:{req.vis_min!r}:{req.vis_max!r}"
     )
     cached_tile = _cache.get(cache_key)
     if cached_tile:
@@ -228,7 +230,17 @@ def _fetch_gee_tiles_sync(req: GEETileRequest) -> dict:
             aggregation_mode=agg_mode,
             bbox_only=False,
         )
-        tile_url = get_tile_url(image, req.variable, custom_min=req.vis_min, custom_max=req.vis_max)
+        visualization = vis_params(req.variable, custom_min=req.vis_min, custom_max=req.vis_max)
+        tile_url = get_tile_url(image, visualization)
+        palette = visualization["palette"]
+        lower, upper = visualization["min"], visualization["max"]
+        color_stops = [
+            {
+                "value": upper if index == len(palette) - 1 else lower + (upper - lower) * index / (len(palette) - 1),
+                "color": f"#{color.lstrip('#')}",
+            }
+            for index, color in enumerate(palette)
+        ]
         result = {
             "status": "ok",
             "region_name": req.region_name,
@@ -236,6 +248,7 @@ def _fetch_gee_tiles_sync(req: GEETileRequest) -> dict:
             "tile_url": tile_url,
             "vis_min": req.vis_min,
             "vis_max": req.vis_max,
+            "color_stops": color_stops,
         }
         # Cache for 90 minutes (GEE Map ID sessions are valid ~2 hours)
         _cache.set(cache_key, result, expire=5400)

@@ -553,8 +553,9 @@ class OpenMeteoFlatBuffersClient:
 
             try:
                 responses = self.client.weather_api(self.archive_url, params=params)
-                for j, res in enumerate(responses):
-                    req_lat, req_lon = chunk[j] if j < len(chunk) else (res.Latitude(), res.Longitude())
+                if len(responses) != len(chunk):
+                    raise ValueError("Open-Meteo response does not match the requested points")
+                for (req_lat, req_lon), res in zip(chunk, responses):
                     daily = res.Daily()
                     
                     point_values: Dict[str, Any] = {}
@@ -564,7 +565,7 @@ class OpenMeteoFlatBuffersClient:
                             point_values[var_name] = None
                             continue
                         arr = var_obj.ValuesAsNumpy()
-                        valid_vals = arr[~np.isnan(arr)]
+                        valid_vals = arr[np.isfinite(arr)]
                         if len(valid_vals) == 0:
                             point_values[var_name] = None
                         elif var_name in CUMULATIVE_SUM_VARIABLES:

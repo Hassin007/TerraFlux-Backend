@@ -1,0 +1,66 @@
+name: Backend checks
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      TEST_MONGODB_URI: mongodb://localhost:27017/?replicaSet=rs0&directConnection=true
+      MONGODB_DB: terraflux_ci
+      PYTHON_DOTENV_DISABLED: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: 0.12.3
+      - name: Start a disposable MongoDB replica set
+        run: |
+          docker run -d --name terraflux-ci-mongo -p 127.0.0.1:27017:27017 \
+            mongo:8.0.12@sha256:95a98776f273721a295b03098578b06bc10281bb56aa828c77e9f60ecc70b150 \
+            --replSet rs0 --bind_ip_all
+          for attempt in {1..45}; do
+            if docker exec terraflux-ci-mongo mongosh --quiet --eval 'db.adminCommand({ping: 1})' >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec terraflux-ci-mongo mongosh --quiet --eval 'rs.initiate({_id:"rs0", members:[{_id:0, host:"localhost:27017"}]})'
+          for attempt in {1..45}; do
+            if docker exec terraflux-ci-mongo mongosh --quiet --eval 'quit(db.hello().isWritablePrimary ? 0 : 1)'; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs terraflux-ci-mongo
+          exit 1
+      - name: Run the focused suite with MongoDB integration
+        run: uv run --locked pytest -ra
+
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the production image
+        run: docker build -t terraflux-backend:ci .
+      - name: Check the production server
+        run: |
+          docker run -d --name terraflux-ci-backend -p 127.0.0.1:8000:8000 terraflux-backend:ci
+          for attempt in {1..60}; do
+            if curl --fail --silent http://127.0.0.1:8000/health; then
+              test "$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:8000/ready)" = 503
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs terraflux-ci-backend
+          exit 1

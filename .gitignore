@@ -26,11 +26,17 @@ venv.bak/
 
 # =====================================
 # Testing & Coverage
-# (None of the tests should be pushed)
-# =====================================
-tests/
+# Local experiments stay ignored. These files make up the maintained suite.
 **/tests/
 test_*.py
+!/tests/
+/tests/*
+!/tests/test_authenticated_chat.py
+!/tests/test_climate_sampling.py
+!/tests/test_chat_replicas.py
+!/tests/test_chat_streaming.py
+!/tests/test_figures.py
+!/tests/replica_app.py
 *_test.py
 *.test.*
 .pytest_cache/
@@ -80,7 +86,6 @@ __pycache__/
 *.py[cod]
 *$py.class
 *.so
-.python-version
 .mypy_cache/
 .pyre/
 .pytype/

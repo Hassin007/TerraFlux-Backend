@@ -1,292 +1,211 @@
-"""
-Agent HTTP endpoints (Feature 6: TF-SDD-F06 v2).
-Exposes POST /api/agent/analyze with Server-Sent Events (SSE) streaming,
-and provides backward-compatible deprecated POST /api/agent/chat.
-"""
+"""Authenticated chat, streaming replies, and saved conversation endpoints."""
 
+import asyncio
 import json
 import logging
-import inspect
-import asyncio
-import ipaddress
-from datetime import datetime, timezone
-from typing import Optional, List
-from fastapi import APIRouter, HTTPException, Request, Response
-from fastapi.concurrency import run_in_threadpool
+from collections.abc import AsyncIterator
+from contextlib import aclosing, suppress
+from typing import Annotated
+from uuid import UUID, uuid4
+
+import anyio
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from pydantic import BaseModel, Field, StringConstraints
+from pymongo.errors import PyMongoError
 
-from backend.config import settings
+from backend.agent.guardrails import CONVERSATION_TOKEN_LIMIT, CONVERSATION_TOKEN_SAFETY_MARGIN
+from backend.agent.history import ChatHistory, ChatRun, RUN_TIMEOUT_SECONDS, require_history
+from backend.agent.prompts import get_system_prompt
 from backend.agent.streaming import run_agent_streaming
-from backend.agent.graph import run_agent
-from backend.agent.conversation import (
-    get_conversation,
-    create_conversation,
-    check_ip_cooldown,
-    check_user_cooldown,
-    sweep_inactive_conversations,
-    check_user_daily_token_quota,
-)
+from backend.agent.token_estimator import estimate_messages_tokens
+from backend.auth import SignedInAccount
+from backend.config import settings
 
-logger = logging.getLogger("routes.agent")
-
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/agent", tags=["Agent"])
+History = Annotated[ChatHistory, Depends(require_history)]
 
 
 class AnalyzeRequest(BaseModel):
-    query: str = Field(..., description="User query for geospatial and climate analysis")
-    anonymous_id: Optional[str] = Field(None, description="Client-persisted unique anonymous ID")
-    conversation_id: Optional[str] = Field(
-        None, description="Optional conversation UUID to continue a prior conversation (FR-1)"
-    )
+    query: str = Field(min_length=1, max_length=12_000)
+    prompt: str | None = Field(default=None, min_length=1, max_length=10_000)
+    request_id: UUID
+    conversation_id: UUID | None = None
+    retry_turn_id: UUID | None = None
 
 
 class AgentChatRequest(BaseModel):
-    message: str = Field(..., description="User query message")
+    message: str = Field(min_length=1, max_length=10_000)
 
 
-class AgentChatResponse(BaseModel):
-    reply: str
-    topic_blocked: bool = False
-    tool_calls_made: list[dict] = []
-    iterations: int = 0
-    hit_cap: bool = False
-    topic_check_result: Optional[dict] = None
+class RenameChatRequest(BaseModel):
+    title: Annotated[str, StringConstraints(
+        strip_whitespace=True, min_length=1, max_length=100, pattern=r"^[^\r\n\u2028\u2029]+$",
+    )]
 
 
-def _is_ip_trusted(ip_str: str, trusted_list: list) -> bool:
-    """
-    Checks if an IP address string is trusted:
-    - Matches exact string names (e.g. 'testclient', 'localhost', '127.0.0.1', '::1')
-    - Supports wildcard '*' (trusts all proxies)
-    - Supports CIDR ranges (e.g. '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '127.0.0.0/8')
-    """
-    clean_ip = (ip_str or "").strip()
-    if not clean_ip:
-        return False
-
-    for item in trusted_list:
-        raw_item = str(item or "").strip()
-        if not raw_item:
-            continue
-        if raw_item == "*" or raw_item.lower() == clean_ip.lower():
-            return True
-        try:
-            net = ipaddress.ip_network(raw_item, strict=False)
-            addr = ipaddress.ip_address(clean_ip)
-            if addr in net:
-                return True
-        except ValueError:
-            continue
-
-    return False
+async def seed_messages(history: ChatHistory, run: ChatRun, query: str) -> list:
+    prompt = HumanMessage(content=query)
+    capacity = min(CONVERSATION_TOKEN_LIMIT, settings.DAILY_USER_TOKEN_LIMIT - run.tokens_used)
+    remaining = capacity - CONVERSATION_TOKEN_SAFETY_MARGIN
+    remaining -= estimate_messages_tokens([SystemMessage(content=get_system_prompt()), prompt])
+    pairs = []
+    for turn in await history.recent_turns(run):
+        pair = (HumanMessage(content=turn["prompt"]), AIMessage(content=turn["answer"]))
+        remaining -= estimate_messages_tokens(pair)
+        if remaining <= 0:
+            break
+        pairs.append(pair)
+    return [message for pair in reversed(pairs) for message in pair] + [prompt]
 
 
-def get_client_ip(request: Request) -> str:
-    """
-    Extracts client IP safely:
-    Only trusts X-Forwarded-For or X-Real-IP if the direct socket connection
-    (request.client.host) originates from a configured trusted proxy, test environment,
-    or matches a configured CIDR block / wildcard.
-    Otherwise returns direct request.client.host.
-    """
-    direct_ip = request.client.host.strip() if request.client and request.client.host else "127.0.0.1"
-    trusted_proxies = list(getattr(settings, "TRUSTED_PROXIES", ["127.0.0.1", "::1"]))
-    trusted_proxies.extend(["127.0.0.1", "::1", "testclient", "localhost"])
+async def run_events(history: ChatHistory, run: ChatRun, *, legacy_response: bool = False) -> AsyncIterator[dict]:
+    saved = False
+    terminal_error = None
+    used = run.tokens_used
 
-    # If direct connection is from a trusted reverse proxy, inspect forwarding headers
-    if _is_ip_trusted(direct_ip, trusted_proxies):
-        forwarded = request.headers.get("x-forwarded-for")
-        if forwarded:
-            parts = [p.strip() for p in forwarded.split(",") if p.strip()]
-            if parts:
-                return parts[0]
+    async def record_usage(tokens: int) -> None:
+        nonlocal used
+        used = await history.charge(run, tokens)
 
-        real_ip = request.headers.get("x-real-ip")
-        if real_ip and real_ip.strip():
-            return real_ip.strip()
+    async def store_figure(path: str, region: str, variable: str, figure_type: str) -> str:
+        return await history.figures.save(path, region, variable, figure_type)
 
-    return direct_ip
+    try:
+        yield {"type": "conversation_started", "conversation_id": run.conversation_id}
+        async with asyncio.timeout(RUN_TIMEOUT_SECONDS):
+            seed = await seed_messages(history, run, run.query)
+            async with aclosing(run_agent_streaming(
+                run.query, seed, record_usage, lambda: settings.DAILY_USER_TOKEN_LIMIT - used,
+                legacy_response=legacy_response, store_figure=store_figure,
+            )) as events:
+                async for event in events:
+                    if event["type"] in ("result", "blocked"):
+                        result = event if event["type"] == "result" else {"answer": event["message"], "blocked": True}
+                        await history.complete(run, result)
+                        saved = True
+                        yield {
+                            **event,
+                            "conversation_id": run.conversation_id,
+                            "daily_tokens_used": used,
+                            "daily_token_limit": settings.DAILY_USER_TOKEN_LIMIT,
+                        }
+                        return
+                    if event["type"] == "error":
+                        terminal_error = event["message"]
+                        break
+                    yield event
+    except TimeoutError:
+        terminal_error = "The reply timed out. Reopen the chat to retry the saved message."
+    except (PyMongoError, HTTPException):
+        logger.error("Could not save the agent reply")
+        terminal_error = "The reply could not be saved. Reopen the chat to check its status."
+    finally:
+        if not saved:
+            with anyio.CancelScope(shield=True):
+                try:
+                    await history.interrupt(run)
+                except PyMongoError:
+                    logger.error("Could not mark the reply as interrupted; the lease will expire")
+    if not saved:
+        yield {"type": "error", "message": terminal_error or "The reply was interrupted."}
 
 
 @router.post("/analyze")
-async def analyze_stream(req: AnalyzeRequest, request: Request) -> Response:
-    """
-    Streams SSE events for the agent reasoning loop with conversational memory and daily quotas (TF-SDD-F07 v3).
-    - Validates anonymous_id + IP fingerprint.
-    - Enforces 200k daily token quota per user.
-    - Runs lazy 30m inactivity sweep across conversations.
-    - Streams SSE events ('status', 'result', 'blocked', 'session_expired_notice', 'conversation_ended', 'daily_quota_exceeded', 'error').
-    """
-    import uuid
-    query = (req.query or "").strip()
-    if not query:
-        raise HTTPException(status_code=400, detail="Query cannot be empty.")
+async def analyze_stream(req: AnalyzeRequest, account: SignedInAccount, history: History) -> Response:
+    query = req.query.strip()
+    prompt = (req.prompt or query).strip()
+    if not query or not prompt:
+        raise HTTPException(422, "Enter a message to continue.")
+    if req.retry_turn_id and not req.conversation_id:
+        raise HTTPException(422, "An interrupted message needs a conversation ID.")
+    run = await history.begin(account.uid, str(req.conversation_id) if req.conversation_id else None,
+                              str(req.request_id), prompt, str(req.retry_turn_id) if req.retry_turn_id else None,
+                              query=query)
 
-    anonymous_id = (req.anonymous_id or "").strip() or str(uuid.uuid4())
-
-    # Extract client IP and user fingerprint
-    client_ip = get_client_ip(request)
-    user_key = f"{client_ip}:{anonymous_id}"
-
-    # ── Step 0b: Check Daily User Token Quota (200,000 tokens/day)
-    allowed_quota, tokens_used, reset_at = check_user_daily_token_quota(user_key)
-    if not allowed_quota:
-        now = datetime.now(timezone.utc)
-        retry_after_sec = max(1, int((reset_at - now).total_seconds()))
-        retry_iso = reset_at.isoformat().replace("+00:00", "Z")
-        logger.info(f"User '{user_key}' exceeded daily token quota ({tokens_used}/{settings.DAILY_USER_TOKEN_LIMIT}). Rejected until {retry_iso}")
-        return Response(
-            content=json.dumps({
-                "error": "daily_quota_exceeded",
-                "message": f"You have reached your daily limit of {settings.DAILY_USER_TOKEN_LIMIT:,} tokens. Your quota resets at UTC midnight.",
-                "retry_after": retry_iso,
-                "tokens_used": tokens_used,
-                "token_limit": settings.DAILY_USER_TOKEN_LIMIT,
-            }),
-            status_code=429,
-            media_type="application/json",
-            headers={"Retry-After": str(retry_after_sec)},
-        )
-
-    # Lazy cleanup of conversations inactive for > 30 minutes
-    sweep_inactive_conversations()
-
-    # ── Step 1: Check Conversation & User Cooldown (FR-1, FR-4, FR-10, FR-11, FR-12)
-    provided_conv_id = (req.conversation_id or "").strip() or None
-    target_conversation_id: Optional[str] = None
-    was_inactivity_evicted = False
-    if req.conversation_id:
-        existing_state = get_conversation(req.conversation_id)
-        if existing_state is not None:
-            # Continuing an existing, active conversation -> allowed within 1-hour session window
-            target_conversation_id = existing_state.conversation_id
-        else:
-            was_inactivity_evicted = True
-
-    # If new conversation or prior conversation expired / ended
-    if target_conversation_id is None:
-        cooldown_ends = check_user_cooldown(user_key)
-        if cooldown_ends is not None:
-            now = datetime.now(timezone.utc)
-            if cooldown_ends.tzinfo is None:
-                cooldown_ends = cooldown_ends.replace(tzinfo=timezone.utc)
-            retry_after_sec = max(1, int((cooldown_ends - now).total_seconds()))
-            retry_iso = cooldown_ends.isoformat().replace("+00:00", "Z")
-
-            logger.info(f"User '{user_key}' rejected under cooldown until {retry_iso} (Retry-After: {retry_after_sec}s)")
-            return Response(
-                content=json.dumps({
-                    "error": "rate_limited",
-                    "message": f"Rate limit cooldown active. Please try again after {retry_iso}.",
-                    "retry_after": retry_iso,
-                }),
-                status_code=429,
-                media_type="application/json",
-                headers={"Retry-After": str(retry_after_sec)},
-            )
-
-        # Allowed to start new conversation
-        new_conv = create_conversation(client_ip, user_key=user_key)
-        target_conversation_id = new_conv.conversation_id
-
-    # ── Step 2: Open SSE Stream (FR-1, FR-2, FR-3, FR-5) ──────────────────────
-    async def sse_event_generator():
-        queue: asyncio.Queue = asyncio.Queue()
-        done_sentinel = object()
+    async def sse():
+        queue: asyncio.Queue = asyncio.Queue(maxsize=64)
+        finished = object()
 
         async def worker():
             try:
-                # Adaptively pass keyword arguments for backward compatibility with mocks
-                sig = inspect.signature(run_agent_streaming)
-                params = sig.parameters
-                kwargs = {}
-                if "conversation_id" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-                    kwargs["conversation_id"] = target_conversation_id
-                if "client_ip" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-                    kwargs["client_ip"] = client_ip
-                if "user_key" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-                    kwargs["user_key"] = user_key
-                if "was_inactivity_evicted" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-                    kwargs["was_inactivity_evicted"] = was_inactivity_evicted
-                if "request" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-                    kwargs["request"] = request
+                async with aclosing(run_events(history, run)) as events:
+                    async for event in events:
+                        await queue.put(event)
+            except Exception:
+                logger.exception("Unhandled chat stream failure")
+                await queue.put({"type": "error", "message": "The reply was interrupted. Reopen the chat to retry."})
+            await queue.put(finished)
 
-                async for event_dict in run_agent_streaming(query, **kwargs):
-                    await queue.put(event_dict)
-            except Exception as e:
-                logger.exception(f"Unhandled error in analyze SSE stream generator worker: {e}")
-                await queue.put(e)
-            finally:
-                await queue.put(done_sentinel)
-
-        worker_task = asyncio.create_task(worker())
-
+        task = asyncio.create_task(worker())
         try:
             while True:
                 try:
-                    # 15s keepalive heartbeat (Issue 1.4)
-                    item = await asyncio.wait_for(queue.get(), timeout=15.0)
-                    if item is done_sentinel:
-                        break
-                    if isinstance(item, Exception):
-                        err_payload = json.dumps({
-                            "type": "error",
-                            "message": "Something went wrong processing this request. Please try again."
-                        })
-                        yield f"data: {err_payload}\n\n"
-                        break
-                    data_json = json.dumps(item)
-                    yield f"data: {data_json}\n\n"
-                except asyncio.TimeoutError:
-                    if request and await request.is_disconnected():
-                        logger.info(f"Client disconnected during keepalive wait for user '{user_key}'.")
-                        break
-                    # SSE comment keepalive
+                    item = await asyncio.wait_for(queue.get(), timeout=15)
+                except TimeoutError:
                     yield ": ping\n\n"
+                    continue
+                if item is finished:
+                    break
+                yield f"data: {json.dumps(item)}\n\n"
         finally:
-            if not worker_task.done():
-                worker_task.cancel()
-                try:
-                    await worker_task
-                except asyncio.CancelledError:
-                    pass
+            with anyio.CancelScope(shield=True), suppress(asyncio.CancelledError):
+                task.cancel()
+                await task
 
-    return StreamingResponse(
-        sse_event_generator(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
-    )
+    return StreamingResponse(sse(), media_type="text/event-stream", headers={
+        "Cache-Control": "no-store", "X-Accel-Buffering": "no",
+    })
 
 
+@router.get("/conversations")
+async def list_conversations(account: SignedInAccount, history: History, offset: int = Query(0, ge=0)):
+    return await history.list_chats(account.uid, offset)
 
-@router.post("/chat", response_model=AgentChatResponse, deprecated=True)
-async def agent_chat(req: AgentChatRequest, response: Response):
-    """
-    DEPRECATED: Synchronous blocking chat endpoint for TerraFlux geospatial agent (FR-10).
-    Marked deprecated in favor of streaming POST /api/agent/analyze.
-    Emits a deprecation warning and returns a Deprecation response header.
-    """
-    message = (req.message or "").strip()
+
+@router.get("/conversations/{conversation_id}")
+async def get_conversation(conversation_id: UUID, account: SignedInAccount, history: History,
+                           offset: int = Query(0, ge=0)):
+    return await history.load_chat(account.uid, str(conversation_id), offset)
+
+
+@router.patch("/conversations/{conversation_id}")
+async def rename_conversation(conversation_id: UUID, req: RenameChatRequest, account: SignedInAccount, history: History):
+    return await history.rename_chat(account.uid, str(conversation_id), req.title)
+
+
+@router.delete("/conversations/{conversation_id}", status_code=204)
+async def delete_conversation(conversation_id: UUID, account: SignedInAccount, history: History):
+    await history.delete_chat(account.uid, str(conversation_id))
+    return Response(status_code=204)
+
+
+@router.get("/usage")
+async def get_usage(account: SignedInAccount, history: History):
+    return await history.usage(account.uid)
+
+
+@router.post("/chat", deprecated=True)
+async def agent_chat(req: AgentChatRequest, account: SignedInAccount, history: History, response: Response):
+    message = req.message.strip()
     if not message:
-        raise HTTPException(status_code=400, detail="Message cannot be empty.")
-
-    logger.warning(
-        "⚠️ DEPRECATION WARNING: POST /api/agent/chat is deprecated. "
-        "Please migrate to the streaming endpoint POST /api/agent/analyze."
-    )
+        raise HTTPException(422, "Enter a message to continue.")
+    run = await history.begin(account.uid, None, str(uuid4()), message)
     response.headers["Deprecation"] = "true"
-
-    result = await run_in_threadpool(run_agent, message)
-    return AgentChatResponse(
-        reply=result.get("final_answer", ""),
-        topic_blocked=result.get("topic_blocked", False),
-        tool_calls_made=result.get("tool_calls", []),
-        iterations=result.get("iterations", 0),
-        hit_cap=result.get("hit_cap", False),
-        topic_check_result=result.get("topic_check_result"),
-    )
+    async with aclosing(run_events(history, run, legacy_response=True)) as events:
+        async for event in events:
+            if event["type"] in ("blocked", "result"):
+                blocked = event["type"] == "blocked"
+                return {
+                    "reply": event["message"] if blocked else event["answer"],
+                    "topic_blocked": blocked,
+                    "tool_calls_made": event.get("tool_calls_made", []),
+                    "iterations": event.get("iterations", 0),
+                    "hit_cap": event.get("hit_cap", False),
+                    "topic_check_result": event.get("topic_check_result"),
+                }
+            if event["type"] == "error":
+                raise HTTPException(503, event["message"])
+    raise HTTPException(503, "The reply was interrupted.")

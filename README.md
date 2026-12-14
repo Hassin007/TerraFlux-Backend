@@ -2,6 +2,23 @@
 
 Explore precise administrative boundary polygons.
 
+## Local development
+
+Install uv 0.12.3 and use Python 3.12.10, the version in `.python-version`.
+
+```sh
+uv sync --locked
+uv run --locked uvicorn backend.main:app --reload
+```
+
+Check `http://localhost:8000/health` for process liveness. The container health check
+uses `/ready`, which requires a reachable, writable MongoDB deployment that supports
+chat transactions. New chat figures use the same MongoDB database as saved chats and
+expire according to `AGENT_FIGURE_TTL_HOURS`. Run `uv run --locked pytest` for the maintained
+suite. To include the database tests, set `TEST_MONGODB_URI` to a disposable
+MongoDB replica set and `MONGODB_DB` to a dedicated test database. The backend
+workflow starts its own replica set and also checks the production image.
+
 ## Boundary Resolution Strategies
 
 The backend attempts a sequence of strategies to resolve the boundary for a requested region.

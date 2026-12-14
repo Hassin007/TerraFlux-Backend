@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, Any, List, Optional, Tuple
 
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from shapely.geometry import shape, mapping
 import numpy as np
 import pandas as pd
@@ -90,21 +90,6 @@ GEE_CACHE_DIR = Path(getattr(settings, "GEE_CACHE_DIR", settings.CACHE_DIR / "ge
 GEE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 _cache = diskcache.Cache(str(GEE_CACHE_DIR))
 
-
-def get_era5_collection(start_date: str, end_date: str) -> str:
-    """
-    Selects the optimal ERA5 collection:
-    - >= 180 days uses ECMWF/ERA5_LAND/MONTHLY_AGGR (30x faster tile computation)
-    - < 180 days uses ECMWF/ERA5_LAND/DAILY_AGGR
-    """
-    try:
-        d1 = datetime.strptime(start_date, "%Y-%m-%d")
-        d2 = datetime.strptime(end_date, "%Y-%m-%d")
-        if abs((d2 - d1).days) >= 180:
-            return ERA5_MONTHLY_COLLECTION
-    except Exception:
-        pass
-    return ERA5_DAILY_COLLECTION
 
 # Exact 1:1 color palettes synchronized with frontend SCIENTIFIC_COLORMAPS
 _PALETTE_TEMPERATURE = [
@@ -316,12 +301,20 @@ def build_climate_image(
     bbox_only: bool = False,
     collection_override: Optional[str] = None,
 ) -> ee.Image:
-    """Builds clipped, unit-converted raster composite for a time window with adaptive collection switching."""
+    """Build a clipped raster composite over the requested inclusive dates."""
     spec = VARIABLES.get(variable, VARIABLES["temperature_2m_mean"])
-    dataset_name = collection_override or get_era5_collection(start_date, end_date)
+    start = date.fromisoformat(start_date)
+    end_exclusive = date.fromisoformat(end_date) + timedelta(days=1)
+    # Whole-month totals compose exactly. Daily observations preserve partial
+    # months, daily extremes, and the correct weighting for means.
+    use_monthly_totals = (
+        spec.aggregator == "sum" and start.day == end_exclusive.day == 1
+        and (end_exclusive - start).days >= 180
+    )
+    dataset_name = collection_override or (ERA5_MONTHLY_COLLECTION if use_monthly_totals else ERA5_DAILY_COLLECTION)
     collection = (
         ee.ImageCollection(dataset_name)
-        .filterDate(start_date, end_date)
+        .filterDate(start_date, end_exclusive.isoformat())
         .select(spec.bands)
     )
     if geometry is not None:
@@ -357,14 +350,9 @@ def vis_params(
     return {"min": vmin, "max": vmax, "palette": spec.palette}
 
 
-def get_tile_url(
-    image: ee.Image,
-    variable: str,
-    custom_min: Optional[float] = None,
-    custom_max: Optional[float] = None,
-) -> str:
+def get_tile_url(image: ee.Image, visualization: dict) -> str:
     """Extracts dynamic XYZ tile URL template from Earth Engine Image."""
-    map_id_dict = image.getMapId(vis_params(variable, custom_min=custom_min, custom_max=custom_max))
+    map_id_dict = image.getMapId(visualization)
     return map_id_dict["tile_fetcher"].url_format
 
 
@@ -796,8 +784,8 @@ class GEEClimateClient:
 
         poly_str = json.dumps(boundary_geojson, sort_keys=True)
         geom_hash = hashlib.md5(poly_str.encode()).hexdigest()[:12]
-        sorted_vars_str = "_".join(sorted(variables))
-        cache_key = f"gee_spatial_{geom_hash}_{start_date}_{end_date}_{sorted_vars_str}_{grid_size}_{aggregation_mode}"
+        variables_key = "_".join(variables)
+        cache_key = f"gee_spatial_v3_{geom_hash}_{start_date}_{end_date}_{variables_key}_{grid_size}_{aggregation_mode}"
         cached = _cache.get(cache_key)
         if cached:
             return cached
@@ -861,17 +849,11 @@ class GEEClimateClient:
         aggregated_dict: Dict[str, Any] = {}
         for var in variables:
             unit_v = VARIABLE_UNITS.get(var, VARIABLES.get(var, VariableSpec("", [], "", lambda x: x, "°C", 0, 0, [])).unit)
-            m_val = raw_zonal.get(f"{var}_mean")
-            min_v = raw_zonal.get(f"{var}_min")
-            max_v = raw_zonal.get(f"{var}_max")
-            std_v = raw_zonal.get(f"{var}_stdDev")
-            aggregated_dict[var] = {
-                "mean": round(float(m_val), 3) if m_val is not None else None,
-                "min": round(float(min_v), 3) if min_v is not None else None,
-                "max": round(float(max_v), 3) if max_v is not None else None,
-                "std": round(float(std_v), 3) if std_v is not None else None,
-                "unit": unit_v,
-            }
+            summary = {"unit": unit_v}
+            for stat, suffix in (("mean", "mean"), ("min", "min"), ("max", "max"), ("std", "stdDev")):
+                value = raw_zonal.get(f"{var}_{suffix}")
+                summary[stat] = round(float(value), 3) if value is not None and math.isfinite(value) else None
+            aggregated_dict[var] = summary
 
         primary_unit = VARIABLE_UNITS.get(primary_var, "°C")
         primary_zonal = aggregated_dict.get(primary_var, {})
@@ -890,27 +872,17 @@ class GEEClimateClient:
 
         for idx, (lat, lon) in enumerate(candidate_points):
             pt_props = feat_by_id.get(idx, {})
-            if not pt_props and idx < len(sampled_features):
-                pt_props = sampled_features[idx].get("properties", {}) or {}
-
             point_values: Dict[str, Optional[float]] = {}
             for var in variables:
                 val = pt_props.get(var)
                 if val is None and len(variables) == 1:
-                    val = pt_props.get("first")
-                if val is None:
-                    val = pt_props.get("value")
-
-                if val is not None and not np.isnan(val):
-                    point_values[var] = round(float(val), 3)
-                else:
-                    # Fallback to zonal mean if point reduction was genuinely masked
-                    fallback_mean = aggregated_dict.get(var, {}).get("mean")
-                    point_values[var] = fallback_mean
+                    val = pt_props.get("first", pt_props.get("value"))
+                point_values[var] = float(val) if val is not None and math.isfinite(val) else None
 
             primary_val = point_values.get(primary_var)
-            if primary_val is not None:
-                primary_values_list.append(primary_val)
+            if primary_val is None:
+                continue
+            primary_values_list.append(primary_val)
 
             loc = geocoded_locs[idx] if idx < len(geocoded_locs) else {}
             place_name = loc.get("display_name") or loc.get("name") or f"Station #{idx+1}"
@@ -921,43 +893,21 @@ class GEEClimateClient:
                 "lon": lon,
                 "elevation_m": 0,
                 "place_name": place_name,
-                "value": primary_val if primary_val is not None else 0.0,
+                "value": primary_val,
                 "values": point_values,
                 "unit": primary_unit,
             })
 
-        # Zonal statistics & telemetry HUD computation for primary variable
-        mean_val = primary_zonal.get("mean")
-        if mean_val is None:
-            mean_val = float(np.mean(primary_values_list)) if primary_values_list else 0.0
-        mean_val = round(float(mean_val), 3)
+        if not primary_values_list:
+            return {"status": "error", "message": "No usable Earth Engine samples for this selection."}
 
-        min_val = primary_zonal.get("min")
-        if min_val is None:
-            min_val = float(np.min(primary_values_list)) if primary_values_list else 0.0
-        min_val = round(float(min_val), 3)
-
-        max_val = primary_zonal.get("max")
-        if max_val is None:
-            max_val = float(np.max(primary_values_list)) if primary_values_list else 0.0
-        max_val = round(float(max_val), 3)
-
-        std_val = primary_zonal.get("std")
-        if std_val is None:
-            std_val = float(np.std(primary_values_list)) if primary_values_list else 0.0
-        std_val = round(float(std_val), 3)
-
-        p10_val = round(float(np.percentile(primary_values_list, 10)), 2) if primary_values_list else min_val
-        p90_val = round(float(np.percentile(primary_values_list, 90)), 2) if primary_values_list else max_val
-
-        baseline_diff = round(mean_val - 14.5, 2) if "temp" in primary_var.lower() else 0.0
-
-        # Update primary variable in aggregated dict if it had nulls
-        if aggregated_dict.get(primary_var, {}).get("mean") is None:
-            aggregated_dict[primary_var]["mean"] = mean_val
-            aggregated_dict[primary_var]["min"] = min_val
-            aggregated_dict[primary_var]["max"] = max_val
-            aggregated_dict[primary_var]["std"] = std_val
+        stats = {}
+        for stat, reducer in (("mean", np.mean), ("min", np.min), ("max", np.max), ("std", np.std)):
+            value = primary_zonal.get(stat)
+            stats[stat] = value if value is not None else round(float(reducer(primary_values_list)), 3)
+        primary_zonal.update(stats)
+        stats["p10"] = round(float(np.percentile(primary_values_list, 10)), 2)
+        stats["p90"] = round(float(np.percentile(primary_values_list, 90)), 2)
 
         response_data: Dict[str, Any] = {
             "status": "ok",
@@ -970,22 +920,13 @@ class GEEClimateClient:
             "points_sampled": len(points),
             "points": points,
             "aggregated": aggregated_dict,
-            "stats": {
-                "mean": mean_val,
-                "min": min_val,
-                "max": max_val,
-                "std": std_val,
-                "p10": p10_val,
-                "p90": p90_val,
-                "decadal_trend": 0.28,
-                "baseline_diff": baseline_diff,
-            },
+            "stats": stats,
             "notice": None,
         }
 
         # Cache indefinitely
         _cache.set(cache_key, response_data, expire=None)
-        logger.info(f"[gee_climate] Spatial grid stats complete for '{region_id}' ({primary_var}): {len(points)} points, mean={mean_val} {primary_unit}")
+        logger.info(f"[gee_climate] Spatial grid stats complete for '{region_id}' ({primary_var}): {len(points)} points, mean={stats['mean']} {primary_unit}")
         return response_data
 
 

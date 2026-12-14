@@ -1,20 +1,29 @@
 import sys, os
 sys.path.insert(0, os.path.dirname(__file__))
 
+import asyncio
+import unicodedata
+from urllib.parse import quote
+
 import matplotlib
 matplotlib.use("Agg")  # Enforce headless, non-GUI Agg backend for thread safety
 import matplotlib.pyplot as plt
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Literal
 import requests, logging
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 from backend.config import settings
+from backend.auth import SignedInAccount, require_account
+from backend.agent.history import ChatHistory
+from backend.models.map_scale import MapColorScale
+from pymongo import AsyncMongoClient
+from pymongo.errors import PyMongoError
 
 logger = logging.getLogger(__name__)
 
@@ -32,14 +41,33 @@ async def lifespan(app: FastAPI):
         init_earth_engine()
     except Exception as e:
         logger.warning(f"GEE initialization skipped: {e}")
-    yield
+    app.state.chat_history = None
+    client = None
+    figure_cleanup = None
+    if settings.MONGODB_URI:
+        try:
+            client = AsyncMongoClient(settings.MONGODB_URI, tz_aware=True, timeoutMS=5_000)
+            history = ChatHistory(client)
+            app.state.chat_history = history
+            figure_cleanup = asyncio.create_task(history.figures.maintain_expiry())
+            await history.ensure_indexes()
+        except (PyMongoError, ValueError) as exc:
+            logger.error("Chat database initialization failed (%s)", type(exc).__name__)
+    try:
+        yield
+    finally:
+        if figure_cleanup is not None:
+            figure_cleanup.cancel()
+            with suppress(asyncio.CancelledError):
+                await figure_cleanup
+        if client is not None:
+            await client.close()
 
 app = FastAPI(title="TerraFlux API", version="1.0.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.CORS_ORIGINS if settings.CORS_ORIGINS else ["http://localhost:3000"],
-    allow_origin_regex=getattr(settings, "CORS_ORIGIN_REGEX", r"^https://.*\.vercel\.app$"),
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
     expose_headers=["Content-Disposition", "X-Climate-Notice"],
@@ -104,10 +132,12 @@ class FigureRequest(BaseModel):
     preset:          str                    = "presentation_16_9"
     theme:           str                    = "publication_light"
     format:          str                    = "png"
-    dpi:             int                    = 300
+    dpi:             int                    = Field(default=300, ge=1, le=600)
     vis_min:         Optional[float]        = None
     vis_max:         Optional[float]        = None
     climate_grid:    Optional[List[Dict[str, Any]]] = None
+    aggregation_mode: Literal["mean", "max", "min"] = "mean"
+    map_color_scale: MapColorScale | None = None
 
 
 class ForecastRequest(BaseModel):
@@ -124,7 +154,24 @@ def health():
     return {"status": "ok"}
 
 
-@app.get("/api/search")
+@app.get("/ready")
+async def readiness(request: Request):
+    history = getattr(request.app.state, "chat_history", None)
+    if history is not None:
+        try:
+            server = await history.client.admin.command("hello")
+            if server.get("isWritablePrimary") and (server.get("setName") or server.get("msg") == "isdbgrid"):
+                await history.ensure_indexes()
+                return JSONResponse({"status": "ok"}, headers={"Cache-Control": "no-store"})
+        except PyMongoError:
+            pass
+    return JSONResponse({"status": "unavailable"}, status_code=503, headers={"Cache-Control": "no-store"})
+
+
+workspace = APIRouter(prefix="/api", dependencies=[Depends(require_account)])
+
+
+@workspace.get("/search")
 def search_regions(q: str = Query(..., min_length=2)):
     """
     Search any place at any level using Nominatim.
@@ -385,7 +432,6 @@ def _generate_climate_data_sync(req: ClimateRequest) -> tuple[int, dict, dict]:
       3. Compute telemetry stats and return points + aggregated metrics
     """
     from tools.boundary_tool import get_boundary
-    from tools.climate_tool import sample_climate_grid
     import numpy as np
 
     region_name = (req.region_name or "").strip()
@@ -465,8 +511,9 @@ def _generate_climate_data_sync(req: ClimateRequest) -> tuple[int, dict, dict]:
 
     for idx, p in enumerate(raw_points):
         val = p.get("values", {}).get(req.variable)
-        if val is not None:
-            values_list.append(val)
+        if val is None or not np.isfinite(val):
+            continue
+        values_list.append(val)
 
         loc = p.get("location") or {}
         place_name = loc.get("place_name") or loc.get("name") or f"Station #{idx+1}"
@@ -477,29 +524,20 @@ def _generate_climate_data_sync(req: ClimateRequest) -> tuple[int, dict, dict]:
             "lon": p.get("lon"),
             "elevation_m": p.get("elevation") or 0,
             "place_name": place_name,
-            "value": val if val is not None else 0,
+            "value": val,
             "unit": unit_str,
         })
 
-    # Summary statistics
-    agg = climate_results.get("aggregated", {}).get(req.variable, {})
-    mean_val = agg.get("mean") if agg.get("mean") is not None else (round(float(np.mean(values_list)), 2) if values_list else 0)
-    min_val = agg.get("min") if agg.get("min") is not None else (round(float(np.min(values_list)), 2) if values_list else 0)
-    max_val = agg.get("max") if agg.get("max") is not None else (round(float(np.max(values_list)), 2) if values_list else 0)
-    std_val = agg.get("std") if agg.get("std") is not None else (round(float(np.std(values_list)), 2) if values_list else 0)
-
-    p10_val = round(float(np.percentile(values_list, 10)), 2) if values_list else min_val
-    p90_val = round(float(np.percentile(values_list, 90)), 2) if values_list else max_val
+    if not values_list:
+        return 502, {"status": "error", "message": "No usable climate samples for this selection."}, {}
 
     stats = {
-        "mean": mean_val,
-        "min": min_val,
-        "max": max_val,
-        "std": std_val,
-        "p10": p10_val,
-        "p90": p90_val,
-        "decadal_trend": 0.28,
-        "baseline_diff": round(mean_val - 14.5, 2) if "temp" in req.variable.lower() else 0.0,
+        "mean": round(float(np.mean(values_list)), 3),
+        "min": round(float(np.min(values_list)), 3),
+        "max": round(float(np.max(values_list)), 3),
+        "std": round(float(np.std(values_list)), 3),
+        "p10": round(float(np.percentile(values_list, 10)), 2),
+        "p90": round(float(np.percentile(values_list, 90)), 2),
     }
 
     response_data = {
@@ -522,7 +560,8 @@ def _generate_climate_data_sync(req: ClimateRequest) -> tuple[int, dict, dict]:
 def _prepare_figure_and_render_sync(req: FigureRequest) -> tuple[plt.Figure, dict]:
     """Synchronous figure rendering pipeline executed in background thread pool."""
     from tools.boundary_tool import get_boundary, get_centroid
-    from visualization import render_figure_by_type
+    from backend.visualization import render_figure_by_type
+    from backend.visualization.data import ClimateBaselineError
 
     region_name = (req.region_name or "").strip()
     if not region_name:
@@ -595,6 +634,7 @@ def _prepare_figure_and_render_sync(req: FigureRequest) -> tuple[plt.Figure, dic
                     end_date=end_d,
                     grid_size=gsize,
                     region_id=region_name.lower().replace(" ", "_"),
+                    aggregation_mode=req.aggregation_mode,
                     isolate_variables=True,
                 )
                 climate_grid = res.get("point_results") or res.get("points") or []
@@ -614,24 +654,28 @@ def _prepare_figure_and_render_sync(req: FigureRequest) -> tuple[plt.Figure, dic
     if req.baseline_period and req.figure_type in ["anomaly", "heatmap"]:
         time_label += f" (Baseline: {req.baseline_period})"
 
-    fig = render_figure_by_type(
-        figure_type=req.figure_type,
-        region_name=region_name,
-        latitude=lat,
-        longitude=lon,
-        variable=req.variable,
-        start_year=req.start_year,
-        end_year=req.end_year,
-        baseline_period=req.baseline_period,
-        preset=req.preset,
-        theme=req.theme,
-        boundary_geojson=boundary,
-        climate_grid=climate_grid,
-        admin_level=req.admin_level,
-        time_label=time_label,
-        vmin=req.vis_min,
-        vmax=req.vis_max,
-    )
+    try:
+        fig = render_figure_by_type(
+            figure_type=req.figure_type,
+            region_name=region_name,
+            latitude=lat,
+            longitude=lon,
+            variable=req.variable,
+            start_year=req.start_year,
+            end_year=req.end_year,
+            baseline_period=req.baseline_period,
+            preset=req.preset,
+            theme=req.theme,
+            boundary_geojson=boundary,
+            climate_grid=climate_grid,
+            admin_level=req.admin_level,
+            time_label=time_label,
+            vmin=req.vis_min,
+            vmax=req.vis_max,
+            map_color_scale=req.map_color_scale,
+        )
+    except ClimateBaselineError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     meta = {
         "region_name": region_name,
@@ -645,18 +689,18 @@ def _prepare_figure_and_render_sync(req: FigureRequest) -> tuple[plt.Figure, dic
     return fig, meta
 
 
-@app.get("/api/figure/catalog")
+@workspace.get("/figure/catalog")
 def get_figure_catalog():
     """Returns the visual figure catalog, presets, variables, and baseline options."""
-    from visualization import get_catalog
+    from backend.visualization import get_catalog
     return get_catalog()
 
 
-@app.post("/api/figure/preview")
+@workspace.post("/figure/preview")
 async def preview_figure(req: FigureRequest):
     """Generates a fast base64 preview image for Figure Builder UI."""
-    from visualization import export_figure_to_base64
-    from visualization.common.export import MATPLOTLIB_RENDER_LOCK
+    from backend.visualization import export_figure_to_base64
+    from backend.visualization.common.export import MATPLOTLIB_RENDER_LOCK
 
     def _task():
         with MATPLOTLIB_RENDER_LOCK:
@@ -671,11 +715,11 @@ async def preview_figure(req: FigureRequest):
     return JSONResponse(content=result)
 
 
-@app.post("/api/figure/export")
+@workspace.post("/figure/export")
 async def export_figure(req: FigureRequest):
     """Generates and streams the publication-grade file (PNG, SVG, PDF)."""
-    from visualization import export_figure_to_buffer
-    from visualization.common.export import MATPLOTLIB_RENDER_LOCK
+    from backend.visualization import export_figure_to_buffer
+    from backend.visualization.common.export import MATPLOTLIB_RENDER_LOCK
 
     def _task():
         fmt = (req.format or "png").lower().strip()
@@ -687,19 +731,33 @@ async def export_figure(req: FigureRequest):
             if fmt not in ["png", "svg", "pdf"]:
                 fmt = "png"
 
-        dpi = req.dpi or 300
         with MATPLOTLIB_RENDER_LOCK:
             fig, meta = _prepare_figure_and_render_sync(req)
             try:
-                buf = export_figure_to_buffer(fig, format_type=fmt, dpi=dpi)
+                buf = export_figure_to_buffer(fig, format_type=fmt, dpi=req.dpi)
                 return buf.getvalue(), fmt, meta
             finally:
                 plt.close(fig)
 
     content_bytes, fmt, meta = await run_in_threadpool(_task)
 
-    safe_region = "".join(c if c.isalnum() else "_" for c in req.region_name).strip("_")
-    filename = f"TerraFlux_{safe_region}_{req.figure_type}_{req.start_year}_{req.end_year}.{fmt}"
+    def filename_part(value: str, fallback: str) -> str:
+        normalized = unicodedata.normalize("NFC", value)
+        return "".join(
+            char if char.isalnum() or char in "_-" or unicodedata.category(char).startswith("M") else "_"
+            for char in normalized
+        ).strip("_-") or fallback
+
+    region = filename_part(req.region_name, "Region")
+    figure_type = filename_part(req.figure_type, "figure")
+    ascii_region = unicodedata.normalize("NFKD", region).encode("ascii", "ignore").decode().strip("_-") or "Region"
+    ascii_type = unicodedata.normalize("NFKD", figure_type).encode("ascii", "ignore").decode().strip("_-") or "figure"
+    suffix = f"_{req.start_year}_{req.end_year}.{fmt}"
+    filename = f"TerraFlux_{region}_{figure_type}{suffix}"
+    ascii_filename = f"TerraFlux_{ascii_region}_{ascii_type}{suffix}"
+    disposition = f'attachment; filename="{ascii_filename}"'
+    if filename != ascii_filename:
+        disposition += f"; filename*=UTF-8''{quote(filename, safe='')}"
 
     media_map = {
         "pdf": "application/pdf",
@@ -711,25 +769,25 @@ async def export_figure(req: FigureRequest):
     return Response(
         content=content_bytes,
         media_type=media_type,
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'}
+        headers={"Content-Disposition": disposition}
     )
 
 
-@app.post("/api/boundary")
+@workspace.post("/boundary")
 async def get_boundary_map(req: BoundaryRequest):
     """Fetch precise boundary polygon and return Folium map HTML (non-blocking)."""
     html, headers = await run_in_threadpool(_generate_boundary_map_sync, req)
     return HTMLResponse(content=html, headers=headers)
 
 
-@app.post("/api/boundary/geojson")
+@workspace.post("/boundary/geojson")
 async def get_boundary_geojson(req: BoundaryRequest):
     """Fetch precise boundary polygon and return structured GeoJSON (non-blocking)."""
     result, headers = await run_in_threadpool(_generate_boundary_geojson_sync, req)
     return JSONResponse(content=result, headers=headers)
 
 
-@app.post("/api/climate")
+@workspace.post("/climate")
 async def get_climate_map(req: ClimateRequest):
     """Full climate pipeline executed in background thread pool (non-blocking)."""
     status_code, content, headers = await run_in_threadpool(_generate_climate_map_sync, req)
@@ -738,14 +796,14 @@ async def get_climate_map(req: ClimateRequest):
     return HTMLResponse(status_code=status_code, content=content, headers=headers)
 
 
-@app.post("/api/climate/data")
+@workspace.post("/climate/data")
 async def get_climate_data(req: ClimateRequest):
     """Full climate sampling data pipeline returning structured JSON points and statistics (non-blocking)."""
     status_code, content, headers = await run_in_threadpool(_generate_climate_data_sync, req)
     return JSONResponse(status_code=status_code, content=content, headers=headers)
 
 
-@app.post("/api/weather/forecast")
+@workspace.post("/weather/forecast")
 async def get_weather_forecast_endpoint(req: ForecastRequest):
     """Fetch live weather and 7-day weather prediction (non-blocking)."""
     from backend.tools.agent_tools.get_weather_forecast import get_weather_forecast
@@ -782,11 +840,27 @@ async def get_weather_forecast_endpoint(req: ForecastRequest):
     return JSONResponse(status_code=400, content={"status": "error", "message": "region_name or latitude/longitude required"})
 
 
-@app.get("/api/agent/usage")
-def get_daily_usage():
-    """Returns the current daily usage counters for Gemini and NVIDIA NIM."""
-    from backend.agent.tool_logging import usage_tracker
-    return usage_tracker.get_counters().model_dump()
+app.include_router(workspace)
+
+
+@app.get("/api/auth/me")
+def get_account(account: SignedInAccount):
+    return {"uid": account.uid, "email": account.email}
+
+
+@app.middleware("http")
+async def disable_api_caching(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.exception_handler(PyMongoError)
+async def database_unavailable(request: Request, exc: PyMongoError):
+    logger.error("Chat database operation failed (%s)", type(exc).__name__)
+    return JSONResponse({"detail": "Saved chats are temporarily unavailable."}, status_code=503,
+                        headers={"Cache-Control": "no-store"})
 
 
 # ── Frontend Static Distribution (Production) ────────────────────────────────
@@ -809,40 +883,23 @@ def serve_root():
         "health": "/health",
     }
 
-# SPA client-side route handler for valid web routes and static root assets
-if frontend_dist and frontend_dist.exists():
-    KNOWN_SPA_ROUTES = {"", "app", "home", "map", "studio", "explore"}
+KNOWN_SPA_ROUTES = {"", "app", "home", "map", "studio", "explore", "guide", "faq"}
 
-    @app.get("/{full_path:path}")
-    def spa_fallback(full_path: str):
-        clean_path = full_path.strip().lstrip("/")
 
-        # Never intercept API, health, docs, or path traversal attempts
-        if (
-            clean_path.startswith("api/")
-            or clean_path in ("api", "health", "docs", "openapi.json", "redoc")
-            or ".." in clean_path
-        ):
-            raise HTTPException(status_code=404, detail="Not found")
-
-        # 1. Check if the requested path is a real static file in dist (e.g., favicon.ico, metadata.json)
-        try:
-            possible_file = (frontend_dist / clean_path).resolve()
-            if (
-                str(possible_file).startswith(str(frontend_dist.resolve()))
-                and possible_file.exists()
-                and possible_file.is_file()
-            ):
-                return FileResponse(str(possible_file))
-        except Exception:
-            pass
-
-        # 2. Check if the path is a known SPA client route
-        root_segment = clean_path.split("/")[0].lower()
-        if root_segment in KNOWN_SPA_ROUTES and frontend_index and frontend_index.exists():
-            return FileResponse(str(frontend_index))
-
+@app.get("/{full_path:path}", include_in_schema=False)
+def spa_fallback(full_path: str):
+    clean_path = full_path.strip().lstrip("/")
+    root_segment = clean_path.split("/", 1)[0].lower()
+    if frontend_dist is None or root_segment in {"api", "health", "ready", "docs", "openapi.json", "redoc"} or ".." in clean_path:
         raise HTTPException(status_code=404, detail="Not found")
+
+    possible_file = (frontend_dist / clean_path).resolve()
+    if possible_file.is_relative_to(frontend_dist.resolve()) and possible_file.is_file():
+        return FileResponse(str(possible_file))
+    if root_segment in KNOWN_SPA_ROUTES and frontend_index and frontend_index.is_file():
+        return FileResponse(str(frontend_index))
+
+    raise HTTPException(status_code=404, detail="Not found")
 
 
 

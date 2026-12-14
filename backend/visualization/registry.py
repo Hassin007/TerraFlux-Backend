@@ -8,6 +8,8 @@ import matplotlib.pyplot as plt
 import pandas as pd
 import numpy as np
 
+from backend.models.map_scale import MapColorScale
+
 from .common.presets import PRESETS
 from .common.labels import VARIABLE_METADATA, get_variable_info
 from .data import (
@@ -16,6 +18,7 @@ from .data import (
     compute_annual_anomalies,
     compute_climatology_climograph,
     compute_year_month_matrix,
+    load_climate_baseline,
 )
 
 from .climate.trend import plot_climate_trend
@@ -146,6 +149,7 @@ def render_figure_by_type(
     time_label: Optional[str] = None,
     vmin: Optional[float] = None,
     vmax: Optional[float] = None,
+    map_color_scale: MapColorScale | None = None,
 ) -> plt.Figure:
     """
     High-level orchestrator that fetches data, computes analytics, and renders the requested figure.
@@ -191,6 +195,7 @@ def render_figure_by_type(
             show_adm1_lines=True,
             vmin=vmin,
             vmax=vmax,
+            map_color_scale=map_color_scale,
         )
 
     # ── CLIMATE TIME-SERIES & STATISTICAL CHART TYPES ─────────────────────────
@@ -209,6 +214,9 @@ def render_figure_by_type(
         variables=needed_vars,
     )
     df_daily = build_climate_dataframe(raw_data.get("daily", {}))
+    baseline_df = None
+    if fig_type == "anomaly" or (fig_type == "heatmap" and baseline_period):
+        baseline_df = load_climate_baseline(df_daily, variable, baseline_period, latitude, longitude)
 
     if fig_type == "trend":
         # Monthly mean aggregation
@@ -235,6 +243,7 @@ def render_figure_by_type(
             df=df_daily,
             variable=variable,
             baseline_str=baseline_period,
+            baseline_df=baseline_df,
         )
         return plot_climate_anomaly(
             df=annual_df,
@@ -292,6 +301,7 @@ def render_figure_by_type(
             variable=variable,
             is_anomaly=is_anom,
             baseline_str=baseline_period,
+            baseline_df=baseline_df,
         )
         return plot_year_month_heatmap(
             df=matrix_df,

@@ -4,16 +4,23 @@ Manages storage of figures in data/agent_generated/ with collision-resistant
 and unguessable filenames, and provides a lazy sweep mechanism on write.
 """
 
+import asyncio
 import logging
-import os
 import re
 import secrets
 import shutil
 import time
 import unicodedata
-from datetime import datetime, timezone
+from contextlib import suppress
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Lock
 from typing import Optional, Union
+
+from gridfs import AsyncGridFSBucket
+from gridfs.errors import NoFile
+from pymongo.asynchronous.database import AsyncDatabase
+from pymongo.errors import PyMongoError
 
 from backend.config import settings
 
@@ -21,6 +28,62 @@ logger = logging.getLogger("agent.figure_storage")
 
 AGENT_FIGURE_TTL_HOURS = getattr(settings, "AGENT_FIGURE_TTL_HOURS", 12)
 AGENT_GENERATED_DIR: Path = getattr(settings, "AGENT_GENERATED_DIR", settings.BASE_DIR / "data" / "agent_generated")
+_sweep_lock = Lock()
+
+
+class SharedFigureStorage:
+    """Keep generated figures in the same MongoDB database as their conversations."""
+
+    def __init__(self, database: AsyncDatabase):
+        self.bucket = AsyncGridFSBucket(database, bucket_name="chat_figures")
+        self.expirations = database.chat_figure_expirations
+
+    async def ensure_indexes(self) -> None:
+        await self.expirations.create_index("expires_at")
+
+    async def save(self, source_path: str, region: str, variable: str, figure_type: str) -> str:
+        source = Path(source_path)
+        filename = generate_secure_filename(region, variable, figure_type, source.suffix)
+        expires_at = datetime.now(timezone.utc) + timedelta(hours=AGENT_FIGURE_TTL_HOURS)
+        file_input = await asyncio.to_thread(source.open, "rb")
+        try:
+            # Register expiry before writing chunks so an interrupted upload can expire too.
+            await self.expirations.insert_one({"_id": filename, "expires_at": expires_at})
+            async with self.bucket.open_upload_stream_with_id(
+                filename, filename, metadata={"expires_at": expires_at},
+            ) as upload:
+                while chunk := await asyncio.to_thread(file_input.read, upload.chunk_size):
+                    await upload.write(chunk)
+        finally:
+            await asyncio.to_thread(file_input.close)
+            try:
+                await asyncio.to_thread(source.unlink, missing_ok=True)
+            except OSError:
+                logger.warning("Could not remove the staged chat figure")
+        return filename
+
+    async def open(self, filename: str):
+        try:
+            return await self.bucket.open_download_stream(filename)
+        except NoFile:
+            return None
+
+    async def purge_expired(self) -> None:
+        expired = self.expirations.find({"expires_at": {"$lte": datetime.now(timezone.utc)}}, {"_id": 1})
+        async for entry in expired:
+            filename = entry["_id"]
+            # GridFS removes remaining chunks even if the upload never created a file document.
+            with suppress(NoFile):
+                await self.bucket.delete(filename)
+            await self.expirations.delete_one({"_id": filename})
+
+    async def maintain_expiry(self) -> None:
+        while True:
+            try:
+                await self.purge_expired()
+            except PyMongoError:
+                logger.warning("Could not purge expired chat figures")
+            await asyncio.sleep(15 * 60)
 
 
 def _slugify_ascii(text: str, fallback: str = "item") -> str:
@@ -103,9 +166,8 @@ def save_generated_figure(
     target_dir: Optional[Path] = None,
 ) -> str:
     """
-    Sweeps target_dir for anything older than AGENT_FIGURE_TTL_HOURS and deletes it,
-    then moves or copies the newly rendered file into data/agent_generated/ with a
-    collision-resistant, hard-to-guess filename (FR-6, FR-8).
+    Removes expired files and stores the newly rendered file under a
+    collision-resistant name. Concurrent saves share the sweep already in progress.
 
     Returns the filename only (e.g. 'sindh_precipitation_trend_20260821_143022_a1b2c3d4.png').
     """
@@ -113,7 +175,11 @@ def save_generated_figure(
     dest_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Sweep expired figures first
-    sweep_expired_figures(target_dir=dest_dir, ttl_hours=ttl_hours)
+    if _sweep_lock.acquire(blocking=False):
+        try:
+            sweep_expired_figures(target_dir=dest_dir, ttl_hours=ttl_hours)
+        finally:
+            _sweep_lock.release()
 
     # 2. Generate secure destination filename
     src = Path(source_path)
@@ -127,15 +193,17 @@ def save_generated_figure(
     dest_path = dest_dir / filename
 
     # 3. Save into destination directory
-    if src.exists():
+    if not src.is_file():
+        raise FileNotFoundError(src)
+    try:
+        shutil.move(str(src), str(dest_path))
+    except OSError as e:
+        logger.warning(f"Could not move figure, copying instead: {e}")
         try:
-            # Move source file to destination to avoid duplicate storage
-            shutil.move(str(src), str(dest_path))
-        except Exception as e:
-            logger.warning(f"Could not move figure, copying instead: {e}")
             shutil.copy2(str(src), str(dest_path))
-    else:
-        logger.warning(f"Source figure path {src} does not exist when saving to agent_generated")
+        except OSError:
+            dest_path.unlink(missing_ok=True)
+            raise
 
     logger.info(f"Saved generated figure to {dest_path}")
     return filename

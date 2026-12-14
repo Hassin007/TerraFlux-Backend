@@ -10,6 +10,15 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 class Settings:
     def __init__(self):
         self.BASE_DIR: Path = BASE_DIR
+        self.FIREBASE_PROJECT_ID = os.getenv("FIREBASE_PROJECT_ID", "").strip()
+        self.FIREBASE_ADMIN_CREDENTIALS_JSON = os.getenv("FIREBASE_ADMIN_CREDENTIALS_JSON", "").strip()
+        self.FIREBASE_INVITED_EMAILS = frozenset(
+            email.strip().casefold()
+            for email in os.getenv("FIREBASE_INVITED_EMAILS", "").split(",")
+            if email.strip()
+        )
+        self.MONGODB_URI = os.getenv("MONGODB_URI", "").strip()
+        self.MONGODB_DB = os.getenv("MONGODB_DB", "terraflux").strip()
         self.GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
         self.GOOGLE_API_KEY: str = os.getenv("GOOGLE_API_KEY", "")
         self.AGENT_MODEL: str = os.getenv("AGENT_MODEL", "gemini-3.5-flash-lite")
@@ -120,4 +129,4 @@ class Settings:
 
 
 settings = Settings()
-
+

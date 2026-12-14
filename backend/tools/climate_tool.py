@@ -204,7 +204,6 @@ def sample_climate_grid(
         from backend.tools.openmeteo_client import VARIABLE_UNITS as OM_UNITS
 
     import math
-    import hashlib
     import logging
     from shapely.geometry import shape, Point
     from shapely.ops import unary_union
@@ -253,7 +252,10 @@ def sample_climate_grid(
 
 
     # ── Cache check ────────────────────────────────────────────────────────────────
-    cache_key = _climate_cache_key(region_id, start_date, end_date, grid_size, cell_selection=cell_sel, model=model_name, aggregation_mode=aggregation_mode)
+    cache_key = _climate_cache_key(
+        region_id, boundary_geojson, start_date, end_date, grid_size,
+        cell_selection=cell_sel, model=model_name, aggregation_mode=aggregation_mode,
+    )
     cached = _load_climate_cache(cache_key)
     if cached:
         cached_agg = cached.get("aggregated", {})
@@ -322,23 +324,14 @@ def sample_climate_grid(
     # Fallback to standard HTTP JSON batching if FlatBuffers returned no points
     if not per_point_summaries:
         raw_responses = _fetch_batch_climate(valid_points, batch_vars, start_date, end_date, cell_selection=cell_sel, model=model_name)
-        point_results_raw = []
-        for i, raw_res in enumerate(raw_responses):
-            if not raw_res or not isinstance(raw_res, dict):
-                continue
-            if i < len(valid_points):
-                lat, lon = valid_points[i]
-            else:
-                lat = raw_res.get("latitude")
-                lon = raw_res.get("longitude")
-
-            if lat is None or lon is None:
+        for (lat, lon), raw_res in zip(valid_points, raw_responses):
+            if raw_res is None:
                 continue
 
             point_values = {}
             daily = raw_res.get("daily", {})
             for var in batch_vars:
-                vals = [v for v in daily.get(var, []) if v is not None]
+                vals = [v for v in daily.get(var, []) if v is not None and math.isfinite(v)]
                 if not vals:
                     point_values[var] = None
                 elif var in CUMULATIVE_SUM_VARIABLES:
@@ -350,7 +343,6 @@ def sample_climate_grid(
                 else:
                     point_values[var] = round(sum(vals) / len(vals), 3)
 
-            point_results_raw.append(raw_res)
             elevation = raw_res.get("elevation")
             per_point_summaries.append({
                 "lat": lat,
@@ -376,7 +368,8 @@ def sample_climate_grid(
     # ── Aggregate across all points for all batch variables ─────────────────────
     aggregated = {}
     for var in batch_vars:
-        vals = [p["values"].get(var) for p in per_point_summaries if p.get("values", {}).get(var) is not None]
+        point_values = (point.get("values", {}).get(var) for point in per_point_summaries)
+        vals = [value for value in point_values if value is not None and math.isfinite(value)]
         if not vals:
             aggregated[var] = {"mean": None, "min": None, "max": None, "std": None, "unit": OM_UNITS.get(var, "")}
         else:
@@ -434,6 +427,7 @@ logger = logging.getLogger(__name__)
 
 def _climate_cache_key(
     region_id: str,
+    boundary_geojson: dict,
     start_date: str,
     end_date: str,
     grid_size: int,
@@ -441,9 +435,13 @@ def _climate_cache_key(
     model: str = "era5_land",
     aggregation_mode: str = "mean",
 ) -> str:
-    """Deterministic cache key indexed by region, time range, grid density, model, and aggregation mode."""
-    raw = f"v7|{region_id}|{start_date}|{end_date}|{grid_size}|{cell_selection}|{model}|{aggregation_mode}"
-    return "climate_grid_" + hashlib.md5(raw.encode()).hexdigest()[:12]
+    """Key each grid by its boundary and sampling parameters."""
+    raw = json.dumps(
+        ["v9", region_id, boundary_geojson, start_date, end_date, grid_size, cell_selection, model, aggregation_mode],
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return "climate_grid_" + hashlib.sha256(raw.encode()).hexdigest()[:24]
 
 
 def _load_climate_cache(key: str) -> dict | None:
@@ -651,10 +649,10 @@ def _fetch_batch_climate(
     model: str | None = None,
     max_retries: int = 3,
     chunk_size: int = 25,
-) -> list[dict]:
+) -> list[dict | None]:
     """
     Fetches climate data for a list of lat/lon points from Open-Meteo Archive API.
-    Splits points into safe chunks with sequential execution and exponential backoff.
+    Leaves a missing result in place when a batch cannot be matched to its points.
     """
     if not points:
         return []
@@ -682,7 +680,7 @@ def _fetch_batch_climate(
 
     chunks = [points[i : i + effective_chunk_size] for i in range(0, len(points), effective_chunk_size)]
 
-    def _fetch_single_chunk(chunk_data: tuple[int, list[tuple[float, float]]]) -> tuple[int, list[dict]]:
+    def _fetch_single_chunk(chunk_data: tuple[int, list[tuple[float, float]]]) -> tuple[int, list[dict | None]]:
         chunk_idx, chunk = chunk_data
         lats_str = ",".join(str(lat) for lat, _ in chunk)
         lons_str = ",".join(str(lon) for _, lon in chunk)
@@ -698,7 +696,6 @@ def _fetch_batch_climate(
             "models": model_name,
         }
 
-        chunk_res = []
         last_error = None
         for attempt in range(1, max_retries + 1):
             try:
@@ -716,12 +713,11 @@ def _fetch_batch_climate(
 
                 r.raise_for_status()
                 data = r.json()
-
-                if isinstance(data, list):
-                    chunk_res.extend(data)
-                elif isinstance(data, dict):
-                    chunk_res.append(data)
-                return chunk_idx, chunk_res
+                records = data if isinstance(data, list) else [data]
+                if len(records) != len(chunk) or not all(isinstance(record, dict) for record in records):
+                    last_error = "Response does not match the requested points"
+                    break
+                return chunk_idx, records
             except Exception as e:
                 last_error = e
                 if attempt < max_retries:
@@ -730,7 +726,7 @@ def _fetch_batch_climate(
                     time.sleep(sleep_sec)
 
         logger.error(f"Open-Meteo batch chunk {chunk_idx + 1} failed after {max_retries} attempts: {last_error}")
-        return chunk_idx, []
+        return chunk_idx, [None] * len(chunk)
 
     # Parallelize point chunks concurrently with max 3 workers
     indexed_chunks = list(enumerate(chunks))

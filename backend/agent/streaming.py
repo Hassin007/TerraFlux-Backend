@@ -7,30 +7,14 @@ status events and a structured final result.
 import asyncio
 import json
 import logging
+from collections.abc import Awaitable, Callable
 from typing import Any, AsyncGenerator, Dict, List, Optional
-from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, HumanMessage, ToolMessage
 
-from fastapi import Request
 from backend.agent.graph import AGENT_GRAPH, AgentState, _extract_text_content, _extract_thought_content
-from backend.agent.guardrails import (
-    BLOCK_MESSAGE,
-    CONVERSATION_TOKEN_LIMIT,
-    CONVERSATION_TOKEN_SAFETY_MARGIN,
-    DAILY_USER_TOKEN_LIMIT,
-)
+from backend.agent.guardrails import BLOCK_MESSAGE
 from backend.agent.figure_storage import save_generated_figure
 from backend.agent.topic_guard import check_topic
-from backend.agent.conversation import (
-    get_conversation,
-    create_conversation,
-    touch_conversation,
-    record_turn,
-    end_conversation,
-    build_seed_messages,
-    record_user_tokens,
-    is_session_expired,
-)
-from backend.agent.token_estimator import get_total_tokens_or_fallback
 
 logger = logging.getLogger("agent.streaming")
 
@@ -119,123 +103,75 @@ def _collect_warnings_from_tool_payload(
             warnings_list.append(msg)
 
 
+async def _save_figure(
+    payload: dict,
+    tool_args: dict,
+    figures: list[dict[str, str]],
+    store_figure: Callable[[str, str, str, str], Awaitable[str]] | None,
+) -> None:
+    file_path = payload.get("file_path")
+    if not file_path:
+        return
+    region = payload.get("region_name") or tool_args.get("region_name", "region")
+    variable = payload.get("variable") or tool_args.get("variable", "climate")
+    figure_type = payload.get("figure_type") or tool_args.get("figure_type", "trend")
+    try:
+        if store_figure is None:
+            filename = await asyncio.to_thread(save_generated_figure, file_path, region, variable, figure_type)
+        else:
+            filename = await store_figure(file_path, region, variable, figure_type)
+    except Exception:
+        logger.exception("Could not store a generated figure")
+        return
+    figures.append({
+        "figure_type": figure_type,
+        "region_name": region,
+        "url": f"/api/agent/files/{filename}",
+    })
+
+
 async def _get_graph_stream(graph: Any, initial_state: dict):
     """
-    Progressively attempts multiple stream modes for compatibility with different
-    LangGraph versions, test mocks, and runtime graph wrappers.
-    Hierarchy:
-      1. stream_mode=["messages", "updates"] (LangGraph 0.2+ dual stream)
-      2. stream_mode="updates" (LangGraph 0.1+ node update stream)
-      3. Parameterless astream(initial_state) (generic / custom mock signature)
+    Support the production graph and simple test doubles without rerunning paid work.
     """
-    # Tier 1: Dual stream mode
-    try:
+    import inspect
+
+    parameters = inspect.signature(graph.astream).parameters
+    if "stream_mode" in parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
         async for chunk in graph.astream(initial_state, stream_mode=["messages", "updates"]):
             yield chunk
-        return
-    except (TypeError, ValueError):
-        pass
-
-    # Tier 2: Updates mode string
-    try:
-        async for chunk in graph.astream(initial_state, stream_mode="updates"):
+    else:
+        async for chunk in graph.astream(initial_state):
             yield chunk
-        return
-    except (TypeError, ValueError):
-        pass
-
-    # Tier 3: Parameterless astream invocation
-    async for chunk in graph.astream(initial_state):
-        yield chunk
 
 
 async def run_agent_streaming(
     query: str,
-    conversation_id: Optional[str] = None,
-    client_ip: str = "127.0.0.1",
-    user_key: Optional[str] = None,
-    was_inactivity_evicted: bool = False,
-    request: Optional[Request] = None,
+    seed_messages: list[BaseMessage],
+    record_usage: Callable[[int], Awaitable[None]],
+    remaining_tokens: Callable[[], int],
+    *,
+    legacy_response: bool = False,
+    store_figure: Callable[[str, str, str, str], Awaitable[str]] | None = None,
 ) -> AsyncGenerator[Dict[str, Any], None]:
-    """
-    Executes the agent loop in streaming mode over the AGENT_GRAPH singleton with conversational memory (TF-SDD-F07 v4).
-    - Streams token-by-token deltas for thoughts and response text in real-time.
-    - Yields grounded status events upon tool completions and captures figures.
-    - Emits a structured terminal result event with tokens, figures, and warnings.
-    """
-    effective_user_key = user_key or f"{client_ip}:anonymous"
-
-    # ── Step 0: Resolve or create conversation state ──────────────────────────
-    conv_state = None
-    if conversation_id:
-        conv_state = get_conversation(conversation_id)
-
-    if conv_state is None:
-        logger.debug(
-            f"run_agent_streaming: conversation_id '{conversation_id}' not found; initializing new conversation for user '{effective_user_key}'"
-        )
-        conv_state = create_conversation(client_ip, user_key=effective_user_key)
-        conversation_id = conv_state.conversation_id
-
-    # If the user was using an expired session, gently notify them upfront
-    if was_inactivity_evicted:
-        yield {
-            "type": "session_expired_notice",
-            "message": "Your previous conversation session concluded due to the 1-hour session limit. A new conversation thread has been started.",
-            "conversation_id": conversation_id,
-        }
-
-    # ── Step 1a: Pre-run Session Duration check (1-hour window) ───────────────
-    if is_session_expired(conv_state):
-        logger.info(
-            f"Conversation '{conversation_id}' reached 1-hour session duration limit."
-        )
-        end_conversation(conversation_id, reason="session_timeout")
-        yield {
-            "type": "conversation_ended",
-            "reason": "session_timeout",
-            "message": "Session duration expired (1-hour limit reached). Rate limited for 2 hours.",
-            "tokens_used": conv_state.tokens_used,
-            "token_limit": CONVERSATION_TOKEN_LIMIT,
-        }
-        return
-
-    # ── Step 1b: Pre-run Token Cap check (FR-7, FR-8) ──────────────────────────
-    if conv_state.tokens_used >= (CONVERSATION_TOKEN_LIMIT - CONVERSATION_TOKEN_SAFETY_MARGIN):
-        logger.info(
-            f"Conversation '{conversation_id}' at/over token limit ({conv_state.tokens_used}/{CONVERSATION_TOKEN_LIMIT})."
-        )
-        end_conversation(conversation_id, reason="token_limit")
-        yield {
-            "type": "conversation_ended",
-            "reason": "token_limit",
-            "message": "Conversation token limit reached. Rate limited for 2 hours.",
-            "tokens_used": conv_state.tokens_used,
-            "token_limit": CONVERSATION_TOKEN_LIMIT,
-        }
-        return
-
-    # ── Step 2: Pre-agent Topic Guard check (FR-6, FR-13) ─────────────────────
-    if request and await request.is_disconnected():
-        logger.info(f"Client disconnected before topic check for user '{effective_user_key}'. Aborting.")
-        return
-
-    topic_result = check_topic(query)
+    previous_turn = None
+    if len(seed_messages) >= 3:
+        question, answer = seed_messages[-3:-1]
+        if isinstance(question, HumanMessage) and isinstance(answer, AIMessage):
+            if isinstance(question.content, str) and isinstance(answer.content, str):
+                previous_turn = (question.content, answer.content)
+    topic_result = await asyncio.to_thread(check_topic, query, previous_turn=previous_turn)
+    legacy_details = {"topic_check_result": topic_result.model_dump()} if legacy_response else {}
     if not topic_result.allowed:
-        logger.info(f"Streaming blocked by topic guard: '{query[:60]}'")
-        touch_conversation(conversation_id)
-        yield {
-            "type": "blocked",
-            "message": BLOCK_MESSAGE,
-        }
+        yield {"type": "blocked", "message": BLOCK_MESSAGE, **legacy_details}
         return
 
-    # ── Step 3: Build seed messages from stored history (FR-3, Section 5.2) ───
-    seed_messages = build_seed_messages(conv_state.messages, query)
     initial_state: AgentState = {
         "messages": seed_messages,
         "iterations": 0,
         "stopped_max_iterations": False,
+        "remaining_tokens": remaining_tokens,
+        "record_usage": record_usage,
     }
 
     figures: List[Dict[str, str]] = []
@@ -245,20 +181,16 @@ async def run_agent_streaming(
     accumulated_thoughts: List[str] = []
     processed_tool_ids = set()
     processed_ai_ids = set()
+    iterations = 0
+    hit_cap = False
     last_aimessage: Optional[AIMessage] = None
     call_id_to_tool_call: Dict[str, Dict[str, Any]] = {}
-    turn_tokens = 0
 
     try:
         # ── Step 4: Stream graph tokens & updates (Multi-tier fallback) ───────
         stream_iter = _get_graph_stream(AGENT_GRAPH, initial_state)
 
         async for chunk in stream_iter:
-            # Actively poll for client disconnection to stop processing immediately
-            if request and await request.is_disconnected():
-                logger.info(f"Client disconnected during graph execution for user '{effective_user_key}'. Aborting.")
-                return
-
             # Case A: Real-time token stream chunk ('messages' | 'updates' | 'values', payload)
             if isinstance(chunk, tuple) and len(chunk) == 2:
                 mode, payload = chunk
@@ -319,7 +251,9 @@ async def run_agent_streaming(
                     if "agent_node" in chunk:
                         node_data = chunk["agent_node"]
                         if isinstance(node_data, dict):
-                            if node_data.get("stopped_max_iterations"):
+                            iterations = node_data.get("iterations", iterations)
+                            hit_cap = node_data.get("stopped_max_iterations", False)
+                            if hit_cap:
                                 warn_msg = "Agent reached maximum iteration limit."
                                 if warn_msg not in warnings:
                                     warnings.append(warn_msg)
@@ -336,8 +270,6 @@ async def run_agent_streaming(
                                         for t in new_thoughts:
                                             if t not in accumulated_thoughts:
                                                 accumulated_thoughts.append(t)
-                                        # Extract token usage from metadata with heuristic fallback
-                                        turn_tokens += get_total_tokens_or_fallback(last_msg, context_messages=messages)
 
                                     for tc in getattr(last_msg, "tool_calls", []) or []:
                                         tc_id = tc.get("id")
@@ -378,28 +310,8 @@ async def run_agent_streaming(
                                         if isinstance(parsed, dict):
                                             _collect_warnings_from_tool_payload(tool_name, parsed, warnings)
 
-                                            # If figure rendered, store in agent_generated and record URL (FR-6)
                                             if tool_name == "render_figure" and "error" not in parsed:
-                                                file_path = parsed.get("file_path")
-                                                region_name = parsed.get("region_name") or tool_args.get("region_name", "region")
-                                                variable = parsed.get("variable") or tool_args.get("variable", "climate")
-                                                fig_type = parsed.get("figure_type") or tool_args.get("figure_type", "trend")
-
-                                                if file_path:
-                                                    try:
-                                                        saved_filename = save_generated_figure(
-                                                            source_path=file_path,
-                                                            region_name=region_name,
-                                                            variable=variable,
-                                                            figure_type=fig_type,
-                                                        )
-                                                        figures.append({
-                                                            "figure_type": fig_type,
-                                                            "region_name": region_name,
-                                                            "url": f"/api/agent/files/{saved_filename}",
-                                                        })
-                                                    except Exception as e:
-                                                        logger.error(f"Error saving generated figure {file_path}: {e}")
+                                                await _save_figure(parsed, tool_args, figures, store_figure)
 
                                             # If interactive map dispatched, capture map_action payload
                                             if tool_name == "render_interactive_map" and parsed.get("status") == "ok":
@@ -422,8 +334,6 @@ async def run_agent_streaming(
                                 for t in new_thoughts:
                                     if t not in accumulated_thoughts:
                                         accumulated_thoughts.append(t)
-                                # Extract token usage from metadata with heuristic fallback
-                                turn_tokens += get_total_tokens_or_fallback(msg, context_messages=messages)
 
                             for tc in getattr(msg, "tool_calls", []) or []:
                                 tc_id = tc.get("id")
@@ -458,25 +368,7 @@ async def run_agent_streaming(
                                 if isinstance(parsed, dict):
                                     _collect_warnings_from_tool_payload(tool_name, parsed, warnings)
                                     if tool_name == "render_figure" and "error" not in parsed:
-                                        file_path = parsed.get("file_path")
-                                        region_name = parsed.get("region_name") or tool_args.get("region_name", "region")
-                                        variable = parsed.get("variable") or tool_args.get("variable", "climate")
-                                        fig_type = parsed.get("figure_type") or tool_args.get("figure_type", "trend")
-                                        if file_path:
-                                            try:
-                                                saved_filename = save_generated_figure(
-                                                    source_path=file_path,
-                                                    region_name=region_name,
-                                                    variable=variable,
-                                                    figure_type=fig_type,
-                                                )
-                                                figures.append({
-                                                    "figure_type": fig_type,
-                                                    "region_name": region_name,
-                                                    "url": f"/api/agent/files/{saved_filename}",
-                                                })
-                                            except Exception as e:
-                                                logger.error(f"Error saving generated figure {file_path}: {e}")
+                                        await _save_figure(parsed, tool_args, figures, store_figure)
 
                                     if tool_name == "render_interactive_map" and parsed.get("status") == "ok":
                                         map_action = parsed
@@ -489,18 +381,12 @@ async def run_agent_streaming(
         if last_aimessage and last_aimessage.content:
             final_answer = _extract_text_content(last_aimessage.content)
 
-        record_turn(
-            conversation_id=conversation_id,
-            user_query=query,
-            assistant_answer=final_answer,
-            turn_tokens=turn_tokens,
-        )
-
-        # Record tokens against user's daily quota
-        daily_total = record_user_tokens(effective_user_key, turn_tokens)
-        current_tokens = conv_state.tokens_used
-
-        # ── Step 6: Yield terminal result event (FR-2, FR-5, FR-9) ────────────
+        if legacy_response:
+            legacy_details.update({
+                "iterations": iterations,
+                "hit_cap": hit_cap,
+                "tool_calls_made": list(call_id_to_tool_call.values()),
+            })
         yield {
             "type": "result",
             "answer": final_answer,
@@ -509,16 +395,11 @@ async def run_agent_streaming(
             "thoughts": accumulated_thoughts,
             "figures": figures,
             "warnings": warnings,
-            "tokens_used": current_tokens,
-            "token_limit": CONVERSATION_TOKEN_LIMIT,
-            "daily_tokens_used": daily_total,
-            "daily_token_limit": DAILY_USER_TOKEN_LIMIT,
-            "conversation_id": conversation_id,
-            "conversation_expired": was_inactivity_evicted,
+            **legacy_details,
         }
 
-    except Exception as e:
-        logger.exception(f"Unexpected error in run_agent_streaming: {e}")
+    except Exception:
+        logger.exception("Unexpected error in run_agent_streaming")
         yield {
             "type": "error",
             "message": "Something went wrong processing this request. Please try again.",
