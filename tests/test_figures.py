@@ -19,6 +19,7 @@ from shapely.geometry import mapping, MultiPolygon, box
 
 from backend import main, visualization
 from backend.auth import Account, require_account
+from backend.tools import map_surface
 from backend.tools.map_surface import MapSurface, interpolate_canvas_samples, mainland_view
 from backend.visualization import data, registry
 from backend.visualization.spatial import spatial_map
@@ -242,6 +243,10 @@ def test_publication_map_clips_surface_and_uses_selected_rainfall_scale(figure_c
     monkeypatch.setattr(GeoAxes, "add_feature", lambda *args, **kwargs: None)
     sample = Mock(side_effect=AssertionError("Do not resample an active map layer"))
     monkeypatch.setattr(climate_tool, "sample_climate_grid", sample)
+    for name in ("boundary_geometry", "mainland_view"):
+        prepare = Mock(wraps=getattr(map_surface, name))
+        monkeypatch.setattr(map_surface, name, prepare)
+        monkeypatch.setattr(spatial_map, name, prepare)
     source_data = MapSurface(np.ma.array(np.full((32, 32), 300.0)), (66, 24, 68, 26), "gee_tiles")
     fetch = Mock(return_value=source_data)
     monkeypatch.setattr(gee_climate, "fetch_map_surface", fetch)
@@ -279,6 +284,8 @@ def test_publication_map_clips_surface_and_uses_selected_rainfall_scale(figure_c
     assert seen == [True]
     assert result.json()["metadata"]["map_layer"] == source
     assert Image.open(BytesIO(b64decode(result.json()["image_base64"].split(",")[1]))).format == "PNG"
+    map_surface.boundary_geometry.assert_called_once_with(COAST)
+    map_surface.mainland_view.assert_called_once()
     sample.assert_not_called()
     if source == "gee_tiles":
         fetch.assert_called_once_with(COAST, (66.0, 24.0, 68.0, 26.0), "precipitation_sum", "2025-12-14", "2026-12-12", "mean")

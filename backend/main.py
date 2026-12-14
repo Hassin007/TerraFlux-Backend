@@ -606,6 +606,7 @@ def _prepare_figure_and_render_sync(req: FigureRequest):
 
     climate_grid = None
     surface = None
+    prepared_map_geometry = None
     start_d = req.start_date or f"{req.start_year}-01-01"
     end_d = req.end_date or f"{req.end_year}-12-31"
     if map_layer:
@@ -632,12 +633,18 @@ def _prepare_figure_and_render_sync(req: FigureRequest):
         time_label = f"{req.start_year}–{req.end_year}" if req.start_year != req.end_year else f"{req.start_year}"
 
     if map_layer:
-        from backend.tools.map_surface import boundary_geometry, interpolate_canvas_samples, mainland_view
+        from backend.tools.map_surface import (
+            PreparedMapGeometry,
+            boundary_geometry,
+            interpolate_canvas_samples,
+            mainland_view,
+        )
 
         geometry = boundary_geometry(boundary or {})
         if geometry.is_empty:
             raise HTTPException(status_code=422, detail="The selected map boundary is unavailable. Reload the map and try again.")
         view = mainland_view(geometry)
+        prepared_map_geometry = PreparedMapGeometry(geometry=geometry, view=view)
         if map_layer == "gee_tiles":
             from tools.gee_climate import fetch_map_surface
 
@@ -720,6 +727,7 @@ def _prepare_figure_and_render_sync(req: FigureRequest):
                 map_color_scale=req.map_color_scale,
                 map_surface=surface,
                 aggregation_mode=req.aggregation_mode,
+                prepared_map_geometry=prepared_map_geometry,
             )
         except ClimateBaselineError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc

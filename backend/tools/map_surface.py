@@ -1,11 +1,18 @@
-"""Numerical surfaces used when exporting an active climate layer."""
+"""Boundary geometry and numerical surfaces for exporting an active climate layer."""
 
 from dataclasses import dataclass
 from typing import Literal
 
 import numpy as np
 from shapely.geometry import box, shape
+from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union
+
+
+@dataclass(frozen=True)
+class PreparedMapGeometry:
+    geometry: BaseGeometry
+    view: BaseGeometry
 
 
 @dataclass(frozen=True)

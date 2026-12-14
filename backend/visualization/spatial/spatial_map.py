@@ -23,7 +23,7 @@ from scipy.interpolate import Rbf, griddata
 from scipy.ndimage import gaussian_filter
 
 from backend.models.map_scale import MapColorScale
-from backend.tools.map_surface import MapSurface, boundary_geometry, mainland_view
+from backend.tools.map_surface import MapSurface, PreparedMapGeometry, boundary_geometry, mainland_view
 
 from ..common.frame import load_brand_assets
 from ..common.labels import format_footer_banner, get_variable_info
@@ -280,6 +280,7 @@ def plot_spatial_climate_map(
     map_color_scale: MapColorScale | None = None,
     map_surface: MapSurface | None = None,
     aggregation_mode: str = "mean",
+    prepared_map_geometry: PreparedMapGeometry | None = None,
 ) -> plt.Figure:
     figsize, dpi, font_scale = get_preset_figsize(preset)
     scale = min(font_scale, figsize[0] / 9, figsize[1] / 5.3)
@@ -287,7 +288,12 @@ def plot_spatial_climate_map(
     dark = theme_name == "dark_modern"
     fig = plt.figure(figsize=figsize, dpi=dpi, facecolor=theme["bg_color"] if dark else "#faf8f3")
     proj = ccrs.PlateCarree()
-    geometry = boundary_geometry(boundary_geojson)
+    if prepared_map_geometry is None:
+        geometry = boundary_geometry(boundary_geojson)
+        view = mainland_view(geometry)
+    else:
+        geometry = prepared_map_geometry.geometry
+        view = prepared_map_geometry.view
 
     if geometry.is_empty:
         ax = fig.add_subplot()
@@ -295,7 +301,6 @@ def plot_spatial_climate_map(
         return fig
 
     samples = _legacy_samples(climate_grid or [], variable)
-    view = mainland_view(geometry)
     is_mainland = view is not geometry
     focus = view if is_mainland else _focus_geometry(geometry, samples)
     aspect = figsize[0] * MAP_PANEL[2] / (figsize[1] * MAP_PANEL[3])
