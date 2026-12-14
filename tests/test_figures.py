@@ -3,6 +3,7 @@ from contextlib import nullcontext
 from base64 import b64decode
 from unittest.mock import Mock
 from urllib.parse import unquote
+import warnings
 
 import pandas as pd
 import numpy as np
@@ -14,11 +15,13 @@ from matplotlib.contour import QuadContourSet
 from matplotlib.figure import Figure
 from PIL import Image
 from shapely.geometry import Polygon
+from shapely.geometry import mapping, MultiPolygon, box
 
 from backend import main, visualization
 from backend.auth import Account, require_account
-from backend.tools.map_surface import MapSurface, interpolate_canvas_samples
+from backend.tools.map_surface import MapSurface, interpolate_canvas_samples, mainland_view
 from backend.visualization import data, registry
+from backend.visualization.spatial import spatial_map
 from tools import boundary_tool, climate_router, climate_tool, gee_climate
 
 
@@ -324,3 +327,44 @@ def test_canvas_sample_surface_matches_web_mercator_idw():
     assert surface.values[[25, 99, 160], [170, 100, 74]].tolist() == pytest.approx([
         98.78634806273679, 31.766471270574527, 0.6586272994460395,
     ], abs=1e-6)
+
+
+def test_saved_us_map_focuses_mainland_and_draws_without_wrapping(monkeypatch):
+    mainland = box(-125, 25, -67, 49)
+    alaska = box(-168, 55, -130, 70)
+    outlying = box(178, 51, 179.9, 52)
+    geometry = MultiPolygon([mainland, alaska, outlying])
+    assert mainland_view(geometry).equals(mainland)
+    monkeypatch.setattr(GeoAxes, "add_feature", lambda *args, **kwargs: None)
+    monkeypatch.setattr(spatial_map, "_country_records", lambda: ())
+
+    # Keep deliberately wide source coordinates to catch a recurrence of
+    # Cartopy wrapping even if the viewport is already correctly focused.
+    samples = [{"lon": -122, "lat": 38, "value": 5}, {"lon": -78, "lat": 34, "value": -10}]
+    surface = interpolate_canvas_samples(geometry, samples)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message="Handling wrapped coordinates.*")
+        fig = spatial_map.plot_spatial_climate_map(
+            {"type": "Feature", "geometry": mapping(geometry)}, climate_grid=samples,
+            region_name="United States", map_surface=surface,
+        )
+        try:
+            fig.canvas.draw()
+            ax = next(axis for axis in fig.axes if isinstance(axis, GeoAxes))
+            assert ax.get_xlim()[0] > -150 and ax.get_xlim()[1] < -45
+            assert any("United States (mainland view)" in text.get_text() for text in fig.texts)
+            assert ax.images[0].get_clip_box() == ax.bbox
+        finally:
+            spatial_map.plt.close(fig)
+
+
+def test_unreachable_country_labels_are_only_requested_once(monkeypatch):
+    download = Mock(side_effect=OSError("offline"))
+    monkeypatch.setattr(spatial_map.shapereader, "natural_earth", download)
+    spatial_map._country_records.cache_clear()
+    try:
+        assert spatial_map._country_records() == ()
+        assert spatial_map._country_records() == ()
+        download.assert_called_once()
+    finally:
+        spatial_map._country_records.cache_clear()

@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 import numpy as np
-from shapely.geometry import shape
+from shapely.geometry import box, shape
 from shapely.ops import unary_union
 
 
@@ -21,6 +21,18 @@ def boundary_geometry(geojson: dict):
     features = geojson.get("features", [geojson])
     polygons = [shape(feature["geometry"]) for feature in features if feature.get("geometry")]
     return unary_union([geom for geom in polygons if geom.is_valid and geom.geom_type in {"Polygon", "MultiPolygon"}])
+
+
+def mainland_view(geometry):
+    """Focus countries with a large mainland and distant overseas territories."""
+    if geometry.geom_type != "MultiPolygon" or geometry.bounds[2] - geometry.bounds[0] <= 180:
+        return geometry
+    mainland = max(geometry.geoms, key=lambda part: part.area)
+    west, south, east, north = mainland.bounds
+    if east - west < 25 or mainland.area < geometry.area * 2 / 3:
+        return geometry
+    window = box(west - 5, south - 5, east + 5, north + 5)
+    return unary_union([part for part in geometry.geoms if part.intersects(window)])
 
 
 def interpolate_canvas_samples(boundary, points: list[dict]) -> MapSurface:

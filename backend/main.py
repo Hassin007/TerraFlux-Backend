@@ -632,23 +632,24 @@ def _prepare_figure_and_render_sync(req: FigureRequest):
         time_label = f"{req.start_year}–{req.end_year}" if req.start_year != req.end_year else f"{req.start_year}"
 
     if map_layer:
-        from backend.tools.map_surface import boundary_geometry, interpolate_canvas_samples
+        from backend.tools.map_surface import boundary_geometry, interpolate_canvas_samples, mainland_view
 
         geometry = boundary_geometry(boundary or {})
         if geometry.is_empty:
             raise HTTPException(status_code=422, detail="The selected map boundary is unavailable. Reload the map and try again.")
+        view = mainland_view(geometry)
         if map_layer == "gee_tiles":
             from tools.gee_climate import fetch_map_surface
 
             try:
-                surface = fetch_map_surface(boundary, geometry.bounds, req.variable, start_d, end_d, req.aggregation_mode)
+                surface = fetch_map_surface(boundary, view.bounds, req.variable, start_d, end_d, req.aggregation_mode)
             except Exception as exc:
                 logger.warning("Earth Engine saved map surface failed", exc_info=True)
                 raise HTTPException(status_code=503, detail="The Earth Engine map layer could not be retrieved. Try saving the map again.") from exc
         else:
             climate_grid = req.climate_grid or []
             try:
-                surface = interpolate_canvas_samples(geometry, climate_grid)
+                surface = interpolate_canvas_samples(view, climate_grid)
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail="The selected map has insufficient samples. Reload the climate layer and try again.") from exc
     elif is_map:

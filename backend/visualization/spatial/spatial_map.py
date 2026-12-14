@@ -12,6 +12,7 @@ import numpy as np
 from cartopy.io import shapereader
 from cartopy.mpl.path import shapely_to_path
 from matplotlib.lines import Line2D
+from matplotlib.image import NonUniformImage
 from matplotlib.patches import FancyBboxPatch
 from matplotlib.textpath import TextPath
 from matplotlib.transforms import BboxTransformTo
@@ -22,7 +23,7 @@ from scipy.interpolate import Rbf, griddata
 from scipy.ndimage import gaussian_filter
 
 from backend.models.map_scale import MapColorScale
-from backend.tools.map_surface import MapSurface, boundary_geometry
+from backend.tools.map_surface import MapSurface, boundary_geometry, mainland_view
 
 from ..common.frame import load_brand_assets
 from ..common.labels import format_footer_banner, get_variable_info
@@ -107,7 +108,11 @@ def _fit_extent(bounds, aspect):
 
 @lru_cache(maxsize=1)
 def _country_records():
-    reader = shapereader.Reader(shapereader.natural_earth("110m", "cultural", "admin_0_countries"))
+    try:
+        reader = shapereader.Reader(shapereader.natural_earth("110m", "cultural", "admin_0_countries"))
+    except OSError as exc:
+        logger.info("Country labels unavailable (%s)", type(exc).__name__)
+        return ()
     try:
         return tuple((record.attributes["NAME"], record.geometry) for record in reader.records())
     finally:
@@ -253,7 +258,9 @@ def plot_spatial_climate_map(
         return fig
 
     samples = _legacy_samples(climate_grid or [], variable)
-    focus = _focus_geometry(geometry, samples)
+    view = mainland_view(geometry)
+    is_mainland = view is not geometry
+    focus = view if is_mainland else _focus_geometry(geometry, samples)
     aspect = figsize[0] * MAP_PANEL[2] / (figsize[1] * MAP_PANEL[3])
     extent = _fit_extent(focus.bounds, aspect)
     ax = fig.add_axes(MAP_PANEL, projection=proj, facecolor="#182938" if dark else "#e4edf0")
@@ -288,24 +295,30 @@ def plot_spatial_climate_map(
             vmin, vmax = vmin - 1, vmin + 1
         norm = mpl.colors.Normalize(vmin, vmax)
 
-    clip_path = shapely_to_path(orient_polygons(geometry))
+    clip_path = shapely_to_path(orient_polygons(view))
     if map_surface is not None and map_surface.source == "gee_tiles":
         west, south, east, north = map_surface.bounds
         artist = ax.imshow(map_surface.values, origin="upper", extent=(west, east, south, north),
                            transform=proj, interpolation="nearest", cmap=cmap, norm=norm, zorder=2)
-        artist.set_clip_path(clip_path, ax.transData)
     elif map_surface is not None:
-        artist = ax.pcolormesh(map_surface.longitudes, map_surface.latitudes, map_surface.values,
-                               transform=proj, shading="gouraud", cmap=cmap, norm=norm, zorder=2, rasterized=True)
-        artist.set_clip_path(clip_path, ax.transData)
+        # The canvas already provides geographic axes. Draw them directly in
+        # Plate Carree data coordinates so Cartopy cannot wrap the mesh at 180°.
+        west, south, east, north = map_surface.bounds
+        artist = NonUniformImage(ax, extent=(west, east, south, north), cmap=cmap, norm=norm,
+                                 interpolation="bilinear", zorder=2)
+        artist.set_data(map_surface.longitudes, map_surface.latitudes[::-1], map_surface.values[::-1])
+        ax.add_image(artist)
     elif len(samples) >= 3:
         artist = _draw_legacy_surface(ax, proj, focus, samples, cmap, norm, map_color_scale is not None)
-        artist.set_clip_path(clip_path, ax.transData)
     else:
+        artist = None
         ax.text(0.5, 0.5, "Climate data unavailable", transform=ax.transAxes, color=theme["text_color"],
                 ha="center", va="center", fontsize=10 * scale, zorder=10)
+    if artist is not None:
+        artist.set_clip_box(ax.bbox)
+        artist.set_clip_path(clip_path, ax.transData)
 
-    ax.add_geometries([geometry], crs=proj, facecolor="none", edgecolor="#f8fafc" if dark else "#172a38",
+    ax.add_geometries([view], crs=proj, facecolor="none", edgecolor="#f8fafc" if dark else "#172a38",
                       linewidth=1.05 * max(0.6, scale), zorder=6)
     gl = ax.gridlines(crs=proj, draw_labels=True, linewidth=0.42, color="#748392" if dark else "#aab6ba",
                       alpha=0.37, linestyle=":", zorder=5, x_inline=False, y_inline=False)
@@ -316,7 +329,8 @@ def plot_spatial_climate_map(
     gl.ylocator = mpl.ticker.MaxNLocator(nbins=5, steps=[1, 2, 2.5, 5, 10])
 
     _add_place_labels(ax, proj, extent, focus, region_name, admin_level, scale, dark)
-    _draw_header(fig, var_info["title"], region_name, time_label, aggregation_mode, theme, scale, dark)
+    location = f"{region_name} (mainland view)" if is_mainland else region_name
+    _draw_header(fig, var_info["title"], location, time_label, aggregation_mode, theme, scale, dark)
     _draw_scale(fig, cmap, norm, map_color_scale.unit if map_color_scale else var_info["unit"],
                 map_color_scale, theme, dark, scale, legacy=map_surface is None)
     format_footer_banner(fig, data_source="ERA5 Reanalysis", projection="WGS84 (EPSG:4326)",
