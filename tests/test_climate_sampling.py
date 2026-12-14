@@ -216,6 +216,28 @@ def test_earth_engine_tiles_use_new_composite_cache(monkeypatch):
     assert cache.set.call_args.args[0].startswith("gee_tiles_v8:")
 
 
+def test_earth_engine_tile_denial_returns_grid_fallback_and_cools_down(monkeypatch):
+    request = gee.GEETileRequest(region_name="United States", start_date="2025-12-14", end_date="2026-12-12")
+    monkeypatch.setattr(gee, "get_gee_client", lambda: Mock(is_available=lambda: True))
+    monkeypatch.setattr(gee, "get_boundary", lambda **kwargs: (polygon_at(0), None))
+    monkeypatch.setattr(gee, "build_boundary_climate_image", Mock())
+    provider = Mock(side_effect=RuntimeError("Permission 'earthengine.maps.create' denied"))
+    monkeypatch.setattr(gee, "get_tile_url", provider)
+    cache, memo = Mock(), {}
+    cache.get.side_effect = memo.get
+    cache.set.side_effect = lambda key, values, expire: memo.update({key: values})
+    monkeypatch.setattr(gee, "_cache", cache)
+
+    first = gee._fetch_gee_tiles_sync(request)
+    second = gee._fetch_gee_tiles_sync(request.model_copy(update={"region_name": "Pakistan"}))
+
+    assert first["status"] == second["status"] == "error"
+    assert first["tile_url"] == second["tile_url"] == ""
+    assert second["region_name"] == "Pakistan"
+    provider.assert_called_once()
+    assert cache.set.call_args.kwargs["expire"] == 300
+
+
 def test_saved_earth_engine_surface_reuses_composite_and_preserves_valid_zero(monkeypatch):
     composite = Mock()
     build = Mock(return_value=composite)

@@ -6,6 +6,7 @@ Exposes direct GEE health checks, zonal stats extraction, point time-series, and
 """
 
 import logging
+from hashlib import sha256
 from typing import Optional, List
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
@@ -191,6 +192,14 @@ async def get_gee_timeseries(req: GEETimeseriesRequest):
 
 
 def _fetch_gee_tiles_sync(req: GEETileRequest) -> dict:
+    credentials_key = sha256(f"{settings.GEE_PROJECT_ID}:{settings.GEE_SERVICE_ACCOUNT_EMAIL}".encode()).hexdigest()
+    permission_key = f"gee_tiles_permission_denied:{credentials_key}"
+    no_tiles = {
+        "status": "error", "region_name": req.region_name, "variable": req.variable, "tile_url": "",
+        "message": "Earth Engine map tiles are unavailable. Grid sampling can still be used.",
+    }
+    if _cache.get(permission_key):
+        return no_tiles
     client = get_gee_client()
     if not client.is_available():
         raise HTTPException(status_code=503, detail="Google Earth Engine engine is unavailable.")
@@ -243,8 +252,13 @@ def _fetch_gee_tiles_sync(req: GEETileRequest) -> dict:
         _cache.set(cache_key, result, expire=5400)
         return result
     except Exception as e:
+        message = str(e)
+        if "earthengine.maps.create" in message and "denied" in message.casefold():
+            logger.warning("Earth Engine tile creation denied (earthengine.maps.create). Falling back to grid samples.")
+            _cache.set(permission_key, True, expire=300)
+            return no_tiles
         logger.error(f"[routes.gee] Tile generation failed: {e}")
-        raise HTTPException(status_code=502, detail=f"Tile generation failed: {e}")
+        raise HTTPException(status_code=502, detail="Earth Engine could not generate map tiles.") from e
 
 
 @router.post("/climate/tiles")
